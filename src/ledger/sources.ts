@@ -75,6 +75,11 @@ export type TrustRegistry = ReadonlyMap<string, TrustClass>;
  * `<harness>:person` for each harness it supports (`claude-code`, `codex`). The consequence
  * channels are registered before anything writes them, so the first one written reads as
  * consequence rather than as an unregistered source.
+ *
+ * The `case:` sources are written for imported answers (`cases/case.ts`, `ledgerSource`). Their
+ * kind is derived in code from how the answer was obtained and whether the person had seen a
+ * suggestion, so an import is never unsourced and a file cannot name its own class. Which cases
+ * were imported is a separate matter, recorded on the row (`ledger/origin.ts`).
  */
 export const DEFAULT_TRUST: TrustRegistry = new Map<string, TrustClass>([
   ["review:blind", "blind"],
@@ -82,6 +87,11 @@ export const DEFAULT_TRUST: TrustRegistry = new Map<string, TrustClass>([
   ["claude-code:person", "census"],
   ["codex:person", "census"],
   ["desk:assisted", "moment"],
+  ["case:blind", "blind"],
+  ["case:census", "census"],
+  ["case:assisted", "moment"],
+  ["case:inferred", "consequence"],
+  ["case:outcome", "consequence"],
   ["accepted:*", "consequence"],
   ["reverted:*", "consequence"],
   ["silence:*", "consequence"],

@@ -2,6 +2,7 @@ import { anytimeLowerBound } from "./anytime.ts";
 import { actWasRight, recordedGoIsYes } from "./ledger/calibration.ts";
 import { adjudicateRows, isLabelRule, type LabelRule, readLabel } from "./ledger/labels.ts";
 import { type DecisionRecord, hashState, settledWithoutAnswer } from "./ledger/ledger.ts";
+import { GROUP_TAG_PREFIX, isHistory, isHoldout, isSelectedCase } from "./ledger/origin.ts";
 import {
   admits,
   DEFAULT_TRUST,
@@ -306,13 +307,23 @@ export function acceptanceSample(
   plan: ResolvedPlan,
   from = 0,
 ): DecisionRecord[] {
+  return drawSample(rows, plan, isPlannedAct, from);
+}
+
+/** Fix the sample before reading labels, identically for fresh and historical decisions. */
+function drawSample(
+  rows: readonly DecisionRecord[],
+  plan: ResolvedPlan,
+  eligible: (r: DecisionRecord) => boolean,
+  from = 0,
+): DecisionRecord[] {
   const seenStates = new Set<string>();
   const perGroup = new Map<string, number>();
   const sample: DecisionRecord[] = [];
   for (let i = Math.max(0, from); i < rows.length; i++) {
     const r = rows[i] as DecisionRecord;
     if (sample.length === plan.sampleSize) break;
-    if (!isPlannedAct(r)) continue;
+    if (!eligible(r)) continue;
     const retry = `${r.gateId}\u0000${r.questionHash}\u0000${r.stateHash}`;
     if (seenStates.has(retry)) continue;
     seenStates.add(retry);
@@ -345,6 +356,34 @@ export function evaluateAcceptance(
 ): AcceptanceResult {
   const resolved = "hash" in plan ? plan : resolvePlan(plan);
   return judgeSample(acceptanceSample(rows, resolved), resolved, trust);
+}
+
+/**
+ * The sealed replay uses the same Clopper-Pearson test on a disjoint population. Its verdict
+ * can never be supplied as an accepted prospective sample. Count actual groups even when a
+ * plan does not cap them, with each ungrouped act its own unit.
+ */
+export function evaluateHoldout(
+  rows: readonly DecisionRecord[],
+  plan: ResolvedPlan,
+  trust: TrustRegistry = DEFAULT_TRUST,
+) {
+  const drawn = drawSample(
+    rows,
+    plan,
+    (r) => r.mode === "shadow" && isHistory(r) && isHoldout(r) && eligibleAct(r),
+  );
+  const result = judgeSample(drawn, plan, trust);
+  // A blind review can fill slots as soon as they are fixed, even during a partial replay.
+  if (result.status === "collecting") return { ...result, sample: drawn.map((r) => r.id) };
+  if (result.status === "awaiting-labels") return result;
+  const prefix = plan.group?.tagPrefix ?? GROUP_TAG_PREFIX;
+  const groups = new Set(drawn.map((r) => r.tags.find((t) => t.startsWith(prefix)) ?? r)).size;
+  return {
+    ...result,
+    status: result.status === "accepted" ? ("passed" as const) : ("failed" as const),
+    groups,
+  };
 }
 
 /**
@@ -456,9 +495,20 @@ export function acceptanceProgress(
   };
 }
 
-/** An act a planned sample may hold: the policy acted, and an oracle answered. */
-export const isPlannedAct = (r: DecisionRecord): boolean =>
-  r.soft === "act" && !r.failedOpen && !settledWithoutAnswer(r);
+/**
+ * An act a planned sample may hold: the policy acted, an oracle answered, the case was not
+ * selected for its content or of unknown selection, and the decision was
+ * not made before the gate's configuration was fixed. A row replayed from imported history
+ * (`ledger/origin.ts`) can fit a bar and support an estimate, and is never a planned act: the
+ * exact bound is a statement about decisions the configuration could not have been shaped by,
+ * and nothing in a ledger can show that a rubric's author never saw last year's answers. So
+ * history cannot promote a gate, fill a planned slot or pass a ledger-only grade as measured,
+ * however many of its rows agree.
+ */
+export const isPlannedAct = (r: DecisionRecord): boolean => eligibleAct(r) && !isHistory(r);
+
+const eligibleAct = (r: DecisionRecord): boolean =>
+  r.soft === "act" && !r.failedOpen && !settledWithoutAnswer(r) && !isSelectedCase(r);
 
 /**
  * True when a complete planned sample can no longer pass, whatever its unread labels turn out

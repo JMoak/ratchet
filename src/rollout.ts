@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   type AcceptancePlan,
   type AcceptanceProgress,
@@ -39,6 +40,7 @@ import {
   type Ledger,
   type Mode,
   settledWithoutAnswer,
+  startWitness,
 } from "./ledger/ledger.ts";
 import { admits, type TrustRegistry } from "./ledger/sources.ts";
 import { hashPolicy } from "./policy.ts";
@@ -72,7 +74,9 @@ export interface AcceptedSample {
  * planned sample that promoted it, which a restore re-derives from the ledger and re-evaluates
  * before honouring enforce (e2e T4-10). Format 1 and 2 checkpoints still load; an enforce one
  * restores enforce only on the earliest planned sample the ledger accepts, and is written back
- * as format 3 with it (e2e V1); see `docs/rollout.md`.
+ * as format 3 with it (e2e V1). An empty target can bind its first append to the checkpoint.
+ * A null anchor without that proof still requires an empty target on restore. Older readers
+ * reject the extra key and start fresh in shadow; see `docs/rollout.md`.
  */
 export type RolloutCheckpoint =
   | {
@@ -96,6 +100,8 @@ export type RolloutCheckpoint =
       readonly mode: Mode;
       readonly afterId: string | null;
       readonly rejected: boolean;
+      /** Only on a shadow phase started with no target rows: the nonce for its first append. */
+      readonly emptyAnchor?: string;
       /** On an enforce checkpoint, and only there: the planned sample that promoted it. */
       readonly accepted?: AcceptedSample;
     };
@@ -311,6 +317,43 @@ interface Target {
   readonly auditRate: () => number;
 }
 
+const belongs = (r: DecisionRecord, gateId: string | undefined, questionId: string | undefined) =>
+  (gateId === undefined || r.gateId === gateId) &&
+  (questionId === undefined || r.questionId === questionId);
+
+const witness = startWitness;
+
+/**
+ * Reserve a witness on the first real row, before its label exists. A timestamp cannot prove
+ * append order (an oracle may send tomorrow's date), and appending a synthetic decision would
+ * change reports. Another writer or a failed append can cost us the proof, but restore always
+ * checks the very first target row, including non-acts.
+ */
+function reserveStart(
+  { ledger, gateId }: Target,
+  questionId: string | undefined,
+  scope: string,
+  nonce?: string,
+): string | undefined {
+  if (!ledger.stampFirstAppend) return undefined;
+  const token = nonce ?? randomBytes(16).toString("hex");
+  return ledger.stampFirstAppend({
+    key: `rollout:${scope}`,
+    token,
+    matches: (row) => belongs(row, gateId, questionId),
+    apply(row, original) {
+      // A gate and a question can start on one row. Never add a proof to an imported witness.
+      if (original.detail?.rolloutStarts !== undefined) return row;
+      const starts = row.detail?.rolloutStarts;
+      const rolloutStarts = [
+        ...(Array.isArray(starts) ? starts : []),
+        witness(scope, token, row.id),
+      ];
+      return { ...row, detail: { ...row.detail, rolloutStarts } };
+    },
+  });
+}
+
 interface Scope {
   readonly hash: string;
   readonly version: string;
@@ -462,6 +505,11 @@ function validCheckpoint(value: unknown): value is RolloutCheckpoint {
     (v.format === 3 &&
       typeof v.rejected === "boolean" &&
       (keys === "afterId,format,mode,rejected,scopeHash" ||
+        (keys === "afterId,emptyAnchor,format,mode,rejected,scopeHash" &&
+          v.afterId === null &&
+          v.mode === "shadow" &&
+          typeof v.emptyAnchor === "string" &&
+          /^[0-9a-f]{32}$/.test(v.emptyAnchor)) ||
         // Only an enforce checkpoint carries a sample; a shadow one with a sample is not ours.
         (keys === "accepted,afterId,format,mode,rejected,scopeHash" &&
           v.mode === "enforce" &&
@@ -482,6 +530,7 @@ function upgradeCheckpoint(c: RolloutCheckpoint): State {
       mode: c.mode,
       afterId: c.afterId,
       rejected: c.rejected,
+      ...(c.emptyAnchor !== undefined ? { emptyAnchor: c.emptyAnchor } : {}),
       ...(c.accepted !== undefined
         ? { accepted: { from: c.accepted.from, sample: [...c.accepted.sample] } }
         : {}),
@@ -541,6 +590,7 @@ export class Rollout {
       mode,
       afterId,
       rejected,
+      ...(s.emptyAnchor !== undefined ? { emptyAnchor: s.emptyAnchor } : {}),
       ...(s.accepted !== undefined
         ? { accepted: { from: s.accepted.from, sample: [...s.accepted.sample] } }
         : {}),
@@ -691,10 +741,8 @@ export class Rollout {
 
   /** The target's rows, in ledger order, labelled or not. */
   private async targetRows(target: Target): Promise<DecisionRecord[]> {
-    return (await target.ledger.all()).filter(
-      (r) =>
-        (target.gateId === undefined || r.gateId === target.gateId) &&
-        (this.opts.questionId === undefined || r.questionId === this.opts.questionId),
+    return (await target.ledger.all()).filter((r) =>
+      belongs(r, target.gateId, this.opts.questionId),
     );
   }
 
@@ -765,8 +813,16 @@ export class Rollout {
       const anchor = rows.findIndex((r) => r.id === state.afterId);
       if (anchor < 0) reset = "checkpoint anchor missing or belongs to another target";
       else start = anchor + 1;
-    } else if (!this.initialized && rows.length > 0) {
-      reset = "empty checkpoint has no verifiable anchor in this nonempty ledger";
+    } else if (!this.initialized && rows[0]) {
+      const first = rows[0];
+      const stamps = first.detail?.rolloutStarts;
+      if (
+        state.emptyAnchor === undefined ||
+        !Array.isArray(stamps) ||
+        !stamps.includes(witness(scope.hash, state.emptyAnchor, first.id))
+      ) {
+        reset = "empty checkpoint has no verifiable anchor in this nonempty ledger";
+      }
     }
     if (!reset && state && this.initialized && target.mode() !== state.mode) {
       reset = "mode changed outside this controller";
@@ -780,8 +836,17 @@ export class Rollout {
       if ("why" in v) reset = v.why;
       else verified = v.accepted;
     }
+    if (reset) boundary("shadow");
+    if (rows.length === 0 && this.state) {
+      const emptyAnchor = reserveStart(
+        target,
+        this.opts.questionId,
+        scope.hash,
+        this.state.emptyAnchor,
+      );
+      if (emptyAnchor !== undefined) this.state = { ...this.state, emptyAnchor };
+    }
     if (reset) {
-      boundary("shadow");
       return status(`holding shadow: ${reset}`, { grade: graded([]) });
     }
     // Only a fully validated checkpoint may restore enforce after a restart.

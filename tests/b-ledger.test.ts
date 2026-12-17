@@ -187,7 +187,8 @@ describe("labelling reads only what was appended since the last read (e2e T2-11)
     expect(await engine.ledger.get?.("from-elsewhere")).toBeDefined();
     expect(await engine.label("from-elsewhere", { correct: true })).toBe(true);
     expect((await other.get("from-elsewhere"))?.outcome?.correct).toBe(true);
-  });
+    // File-heavy: about 1 s alone and past the default 5 s when other suites share the disk.
+  }, 30_000);
 
   it("starts over when the file is rewritten rather than appended to", async () => {
     const path = await file(decision(rec("a")) + decision(rec("b")));

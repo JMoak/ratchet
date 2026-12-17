@@ -5,6 +5,52 @@ import type { Action, Question, QuestionKind, Verdict } from "../types.ts";
 
 export type Mode = "shadow" | "enforce";
 
+/**
+ * The review queue a label came through (`ratchet review`), which says why that row was the one
+ * reviewed:
+ * - `uniform`: a seeded uniform draw from the gate's rows;
+ * - `audit`: an enforcing gate's blind audits, drawn at random from its acts;
+ * - `adjudicate`: an act whose "wrong" label awaited a second review or a tie-break;
+ * - `planned`: the acts of a planned sample;
+ * - `denied`: every row whose label said acting was wrong;
+ * - `nominated`: rows a referee's disagreement with the gate put forward.
+ */
+export type ReviewQueue = "uniform" | "denied" | "audit" | "adjudicate" | "planned" | "nominated";
+
+export const REVIEW_QUEUES: readonly ReviewQueue[] = [
+  "uniform",
+  "denied",
+  "audit",
+  "adjudicate",
+  "planned",
+  "nominated",
+];
+
+/**
+ * The targeted queues: their rows are chosen for what was already answered about them (a label
+ * that says acting was wrong, a second model's disagreement), so the rows they label are not a
+ * sample of the gate's decisions. Selecting on the outcome moves every figure read from the
+ * selected rows (Berkson's paradox), so a label that arrived this way corrects a row that is
+ * already in a sample and puts no row into one (`targetedOnly` in `calibration.ts`).
+ */
+export const TARGETED_QUEUES: readonly ReviewQueue[] = ["denied", "nominated"];
+
+const UNTARGETED_QUEUES: readonly unknown[] = REVIEW_QUEUES.filter(
+  (q) => !TARGETED_QUEUES.includes(q),
+);
+
+/**
+ * True when a label came through a targeted queue. A label with no queue recorded is not
+ * targeted: it reads exactly as every label written before queues were recorded. A queue that is
+ * recorded and is not one of the untargeted ones named here (a hand-edited value, a queue a
+ * later version added) reads as targeted, as an unreadable source reads as unregistered: a route
+ * that cannot be read must not pass as one that was never recorded.
+ */
+export const isTargetedLabel = (o: Pick<Outcome, "queue">): boolean => {
+  const queue: unknown = o.queue;
+  return queue !== undefined && !UNTARGETED_QUEUES.includes(queue);
+};
+
 export interface Outcome {
   readonly at: string;
   /** Was the verdict's leading answer right? */
@@ -21,6 +67,15 @@ export interface Outcome {
    * malformed or unregistered is `unregistered` and fits, grades and promotes nothing.
    */
   readonly source?: string;
+  /**
+   * The review queue the label came through, when it came through one (`ReviewQueue`). The
+   * source says who answered; this says why that row was the one asked about, and the two decide
+   * different things: a blind review of a row a targeted queue chose is a good label on a row
+   * that is not a sample of anything. Absent on every label written before queues were recorded
+   * and on labels that no review queue produced (an application's own, an import's), which read
+   * as they always have.
+   */
+  readonly queue?: ReviewQueue;
   /**
    * Set on a battery member's outcome: the id of the combined row whose label it was derived
    * from. The member's `truth` is its own from `memberTruths` when the battery's label gave one,
@@ -197,8 +252,26 @@ export interface LedgerHealth {
   readonly torn: boolean;
 }
 
+/** A pending stamp is shared by key so repeated evaluations of an empty target keep one proof. */
+export interface FirstAppendStamp {
+  readonly key: string;
+  readonly token: string;
+  readonly matches: (record: DecisionRecord) => boolean;
+  /** Return a stamped copy. The original distinguishes an imported stamp from a peer's. */
+  readonly apply: (record: DecisionRecord, original: DecisionRecord) => DecisionRecord;
+}
+
 export interface Ledger {
   append(record: DecisionRecord): Promise<void>;
+  /**
+   * Reserve the next matching append on this writer. Return the pending token for this key,
+   * keeping the first registration until consumed. Match the original in append call order,
+   * before any I/O. Consume all matches and apply them in registration order, even when a
+   * stamp leaves the row unchanged.
+   * Rollout uses this to prove where a phase began on an empty target. Without it a restart
+   * after rows arrive loses that proof and safely starts fresh in shadow.
+   */
+  stampFirstAppend?(stamp: FirstAppendStamp): string;
   /** Attach an outcome to a record. Returns false if the id is unknown. */
   label(id: string, outcome: Outcome): Promise<boolean>;
   /** Decision insertion order, stable across labels and reloads; rollout uses it as a boundary. */
@@ -221,6 +294,21 @@ export const hashState = (state: string): string =>
 
 /** Same rubric identity that engine decision rows record. */
 export const hashQuestion = (question: Question): string => hashState(JSON.stringify(question));
+
+/**
+ * The witness a rollout phase leaves on its first row when it began on an empty target: a hash of
+ * the phase's scope, the nonce its checkpoint carries (`emptyAnchor`) and the row's own id. It is
+ * what lets a checkpoint with no anchor row be honoured later, by `Rollout` and by every reader
+ * that grades with a checkpoint, and only on the ledger the phase actually began on.
+ */
+export const startWitness = (scope: string, nonce: string, id: string): string =>
+  hashState(JSON.stringify([scope, nonce, id]));
+
+/** True when `row` carries the start witness for this scope and nonce (`detail.rolloutStarts`). */
+export function carriesStartWitness(row: DecisionRecord, scope: string, nonce: string): boolean {
+  const stamps = row.detail?.rolloutStarts;
+  return Array.isArray(stamps) && stamps.includes(startWitness(scope, nonce, row.id));
+}
 
 export const newRecordId = (): string => randomUUID();
 
@@ -286,6 +374,8 @@ export function inheritOutcome(
     truth,
     ...(outcome.note !== undefined ? { note: outcome.note } : {}),
     ...(outcome.source !== undefined ? { source: outcome.source } : {}),
+    // The member was reviewed because its battery was: it came through the same queue.
+    ...(outcome.queue !== undefined ? { queue: outcome.queue } : {}),
     inheritedFrom: combined.id,
   };
 }
@@ -373,8 +463,33 @@ class RowIndex {
   }
 }
 
+/** Reservations belong to the writer, independent of index rebuilds and reads from other writers. */
+class FirstAppendStamps {
+  private readonly pending = new Map<string, FirstAppendStamp>();
+
+  register(stamp: FirstAppendStamp): string {
+    const current = this.pending.get(stamp.key);
+    if (current) return current.token;
+    this.pending.set(stamp.key, stamp);
+    return stamp.token;
+  }
+
+  apply(original: DecisionRecord): DecisionRecord {
+    if (this.pending.size === 0) return original;
+    // A stamp registered by a callback belongs to the next append.
+    let record = original;
+    for (const [key, stamp] of [...this.pending]) {
+      if (!stamp.matches(original)) continue;
+      this.pending.delete(key);
+      record = stamp.apply(record, original);
+    }
+    return record;
+  }
+}
+
 export class MemoryLedger implements Ledger {
   private readonly index = new RowIndex();
+  private readonly stamps = new FirstAppendStamps();
 
   /** Appends that reused an id already held: the first record was kept (`LedgerHealth`). */
   get duplicates(): number {
@@ -385,8 +500,12 @@ export class MemoryLedger implements Ledger {
     return { skipped: 0, duplicates: this.index.duplicates, torn: false };
   }
 
+  stampFirstAppend(stamp: FirstAppendStamp): string {
+    return this.stamps.register(stamp);
+  }
+
   async append(record: DecisionRecord): Promise<void> {
-    this.index.decide(record);
+    this.index.decide(this.stamps.apply(record));
   }
 
   async label(id: string, outcome: Outcome): Promise<boolean> {
@@ -632,6 +751,7 @@ async function statOf(path: string): Promise<FileStamp | undefined> {
  */
 export class JsonlLedger implements Ledger {
   private index = new RowIndex();
+  private readonly stamps = new FirstAppendStamps();
   /** Bytes read through the last newline: where the next read starts. */
   private offset = 0;
   /** The file's size and modification time when it was last read or written whole. */
@@ -665,8 +785,14 @@ export class JsonlLedger implements Ledger {
     return { skipped: this.skipped, duplicates: this.duplicates, torn: this.torn };
   }
 
+  stampFirstAppend(stamp: FirstAppendStamp): string {
+    return this.stamps.register(stamp);
+  }
+
   async append(record: DecisionRecord): Promise<void> {
-    await this.serial(() => this.writeNow([{ type: "decision", record }]));
+    // A registration made while this write is queued belongs to a later append.
+    const stamped = this.stamps.apply(record);
+    await this.serial(() => this.writeNow([{ type: "decision", record: stamped }]));
   }
 
   async label(id: string, outcome: Outcome): Promise<boolean> {

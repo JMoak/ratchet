@@ -288,6 +288,7 @@ describe("one grade, one shape, one sentence", () => {
   it("keeps one JSON shape per kind", () => {
     const shapes: Record<EvidenceGrade["kind"], readonly string[]> = {
       measured: ["kind", "plan", "lowerBound", "errors", "sampleSize", "sources", "at"],
+      backtested: ["kind", "plan", "lowerBound", "errors", "sampleSize", "sources", "at", "groups"],
       estimated: ["kind", "accuracy", "lower", "upper", "n", "confidence", "sources", "at"],
       borrowed: ["kind", "via", "at"],
       none: ["kind", "reason", "labelled", "unselected"],
@@ -309,7 +310,7 @@ describe("one grade, one shape, one sentence", () => {
   });
 
   it("orders grades strongest first", () => {
-    expect(GRADE_KINDS).toEqual(["measured", "estimated", "borrowed", "none"]);
+    expect(GRADE_KINDS).toEqual(["measured", "backtested", "estimated", "borrowed", "none"]);
     expect(atLeast(measured, "estimated")).toBe(true);
     expect(atLeast(estimated, "estimated")).toBe(true);
     expect(atLeast(estimated, "measured")).toBe(false);

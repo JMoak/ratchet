@@ -30,7 +30,13 @@ function terminal(): { readonly io: ReviewIo; readonly close: () => void } {
 }
 
 const argv = process.argv.slice(2);
-const term = argv[0] === "review" ? terminal() : undefined;
+// `review` and `freeze` are a person's steps, and are handed a terminal only when stdin is one.
+// A blind label and the approval of a gate are a person's, and answers on a pipe or from a file
+// cannot be told from a script's (or an agent's, holding the shell), so with any other stdin they
+// get no terminal and refuse with exit code 2, saying why, before reading anything. Nothing is
+// read from stdin in that case.
+const personal = argv[0] === "review" || argv[0] === "freeze";
+const term = personal && process.stdin.isTTY === true ? terminal() : undefined;
 const result = await main(argv, term?.io);
 term?.close();
 // Usage errors go to stderr so a CI log separates "could not run" from a check's verdict.

@@ -50,6 +50,7 @@ import {
   type Outcome,
   settledWithoutAnswer,
 } from "./ledger/ledger.ts";
+import { isSecondOpinion } from "./ledger/origin.ts";
 import type { CalibrationProfile } from "./ledger/profile.ts";
 import {
   COUNTED_SOURCES,
@@ -1774,7 +1775,13 @@ export class Engine implements Asker {
     // A battery member's rows are features of its battery's decision, not decisions, so they
     // hold no planned sample and grade no better than estimated.
     const decided = new Set(decisions.map((r) => r.id));
-    for (const [id, mine] of groupBy(rows, (r) => r.questionId)) {
+    // A second opinion (a referee's row) asks another gate's question of the same state under
+    // its own gate id. Grouped by question id it would sit beside the rows it seconds, unlabelled
+    // and under another policy, and the question's grade would read the newest configuration
+    // across both: a measured question read as none once a referee had answered. It stays in its
+    // own gate's figures and in spend.
+    const own = rows.filter((r) => !isSecondOpinion(r));
+    for (const [id, mine] of groupBy(own, (r) => r.questionId)) {
       setOwn(
         byQuestion,
         id,

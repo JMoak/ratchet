@@ -1,7 +1,87 @@
 # Roadmap
 
-Reviewed 2026-10-21; the end-to-end evaluation and foundations review entries added 2026-11-12.
-Historical milestones below describe the existing tree.
+Reviewed 2026-10-21; the end-to-end evaluation and foundations review entries added 2026-11-12;
+the onboarding entry added 2026-12-17. Historical milestones below describe the existing tree.
+
+## Onboarding from decisions already made (2026-12-17)
+
+The limit on adoption was onboarding: a gate earned evidence only after someone wrote it in
+TypeScript, wired it in and labelled rows one at a time (nine answers in two days on the keywork
+pilot). Five reviews were made for this round (an ingestion audit, the statistics of imported
+and machine-supplied labels, a process review, a catalogue of data sources, and teachers,
+referees and agent-run onboarding) and the path they pointed to is built:
+[guide](onboarding.md), [design](design/cases.md), [CHANGELOG](../CHANGELOG.md), and
+`bun run cases` for the whole of it on a synthetic desk.
+
+Built and tested, all offline (nothing in this round was run against a paid model):
+
+- Cases, map files, gate files and the lock; `ratchet init`, `ingest`, `validate`, `shadow`,
+  `freeze`, `status`, `referee`, `schema`, `guide`; `review --planned` and `--nominated`;
+  `report`, `check` and `trail` reading a frozen gate's own plan.
+- The evidence boundary: history fits a bar and never fills a planned sample; a sealed holdout is
+  read by one configuration and earns `backtested`; decisions made after a freeze count however
+  they arrive; selected cases and labels from targeted queues are never unselected rows.
+- Process fixes the reviews confirmed in code: review answers lost at a crash, a uniform draw
+  skewed by a denials-first pass, a rollout that lost its sample on restart after starting on an
+  empty ledger, a grade that accepted unregistered sources at runtime, and two importers that
+  left a row unlabelled for good when they stopped between asking and labelling (the shared
+  runner repairs both boundaries; the hook's and keywork's own loops are unchanged).
+- Claude Code transcripts as cases. On the machine this was built on a person decided 3 of 97,272
+  tool calls, so transcripts are a sampling frame, and `review --planned` on a frozen gate's
+  sample is the short road to the tool gate's 149 acts.
+
+Decided 2026-12-17 (the choices the evidence settles; each has its reason in the design):
+
+- **History never earns `measured`, and a holdout is read once.** A sealed historical sample
+  supports the same exact bound, but nothing in a ledger can show a rubric's author never saw it,
+  and at least one of twenty candidates passes a zero-error test 64% of the time at the promise
+  (section 17 of [sim-results.md](sim-results.md)).
+- **No machine answer is a label.** A referee's answers are a second gate's rows. Combining them
+  with human labels saved nothing against the 149-act plan a near-perfect gate uses, and a
+  perfect gate still needs 138 human labels for 80% power; a second family pays off inside the
+  gate, as a cascade tier.
+- **A gate file reads only blind and census labels** and holds no bypass. A model may have
+  drafted it.
+- **`init` never guesses the declarations** that decide what labels are worth (which cases the
+  file holds, whether people saw a suggestion, what an answer value means, who is a person).
+- **Unanswered cases stay in the population.** A row a rule decided or a value that was not an
+  answer keeps its case; the fixed samples that then hold unlabelled acts have a review queue.
+- **A case without a group is a group of its own**, and `freeze` shows that claim.
+- **A freeze proposes its bar for the planned test's odds**, among the preset edges that keep the
+  promise, and shows those odds: a bar that only meets the promise on average passes a
+  zero-error plan about one time in seven on the walkthrough's desk.
+
+Still open, the owner's to make:
+
+- **Two invariants were added to `AGENTS.md`** (11: history never qualifies a gate; 12: nothing a
+  model says is a label). They state this design's rules; confirm or reword them.
+- **The hook's inferred answers.** `claude-code:person` and `codex:person` are census in the
+  default registry, and the hook infers a denial from what did not run. The transcript adapter
+  reads the recorded decision instead, and found the inference's population is almost empty.
+  Reclassifying the hook's source would change existing ledgers' evidence, so it was left alone.
+- **Whether a passed backtest may ever shorten the prospective sample.** Not built, and not
+  recommended: it needs an assumption that history and live traffic are exchangeable, which is
+  the thing a planned sample exists to avoid assuming.
+- **What ships.** `examples/cases/` (the refund example and the tool gate file) is not in the
+  package's `files`; `skills/` now is. The version was not bumped.
+- The two choices recorded under the foundations review (the default demotion rule; which
+  promise the product makes) are unchanged.
+
+Next, in the order the evidence suggests:
+
+1. **One live run on real data.** Everything above is tested against deterministic and simulated
+   oracles. The first real export through `shadow --live`, with its spend, its recorded model pin
+   and its fitted bar, is the next evidence milestone; SKUby's reviewed findings or keywork's
+   decisions are the candidates.
+2. **The tool gate through the new path**: ingest transcripts weekly, freeze, and review the
+   planned sample blind.
+3. **A second family inside a gate file** (a cascade tier as data), which the statistics review
+   found is where a stronger model actually buys accuracy.
+4. **More sources**: pull-request reviews through `gh` (the survey's next-ranked source), and
+   the score exports of evaluation platforms, which already say who gave each label.
+5. **Smaller items**: stop a frozen replay at the first answer from a model other than the pin;
+   read large case files as streams; a targeted-row count in the SDK's report; an MCP surface
+   once there is a host without a shell to serve.
 
 ## Applied decision packs (2026-11-17)
 

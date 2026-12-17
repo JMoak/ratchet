@@ -50,7 +50,8 @@ describe("repair tournament", () => {
     ).toBe(true);
     expect(tasks.some((t) => t.candidates.some((c) => c.publicPass && !c.hiddenPass))).toBe(true);
     expect(digest(buildCodeTasks())).toBe(digest(buildCodeTasks()));
-  });
+    // Executes every candidate: under 1 s alone and past the default 5 s on a busy machine.
+  }, 30_000);
 
   it("does not expose labels, ids, or hidden-test results to the judge", () => {
     const task = buildCodeTasks()[0];

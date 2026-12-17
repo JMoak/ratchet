@@ -5,30 +5,42 @@ import {
   describeBattery,
   describeExactBar,
   type ExactBarReading,
-  exactBarFor,
+  rowsForPlan,
   SATURATION_WARN,
 } from "../ledger/bars.ts";
-import { brier, ece, expectedAccuracy, scoredFromLedger } from "../ledger/calibration.ts";
+import {
+  brier,
+  ece,
+  expectedAccuracy,
+  scoredFromLedger,
+  targetedOnly,
+} from "../ledger/calibration.ts";
 import {
   currentConfiguration,
+  describeBacktest,
   describeGrade,
   describeStray,
-  type EvidenceGrade,
+  type GradeReading,
   gradeWord,
   REPORT_DEFAULTS,
   type StrayQuestion,
   strayQuestions,
 } from "../ledger/evidence.ts";
 import type { DecisionRecord } from "../ledger/ledger.ts";
+import { isSelectedCase } from "../ledger/origin.ts";
 import type { CalibrationProfile } from "../ledger/profile.ts";
 import { COUNTED_SOURCES, type TrustClass, trustOf, trustRegistry } from "../ledger/sources.ts";
 import { mean } from "../math.ts";
-import { CliError, ledgerPath, numberFlag, parseArgs, trustFlag } from "./args.ts";
+import { CliError, numberFlag, parseArgs, trustFlag } from "./args.ts";
 import {
   type CommandResult,
   countBy,
   dec,
+  describePlan,
+  EVIDENCE_FLAGS,
+  type EvidenceInput,
   errorClass,
+  evidenceInput,
   findGate,
   type GateGroup,
   groupEvidence,
@@ -45,15 +57,18 @@ import {
 } from "./common.ts";
 import { type OfferedProfile, offered, offeredLine, readProfiles } from "./profile.ts";
 
-export const REPORT_USAGE = `Usage: ratchet report <ledger> [--gate <id>] [--target 0.98] [--min-support 30] [--min-estimated 30] [--trust <prefix>=<class> ...] [--profile <file> ...] [--exact-bar [--group <tagPrefix>]] [--json]
+export const REPORT_USAGE = `Usage: ratchet report [<ledger>] [--dir <dir>] [--lock <file>] [--gate <id>] [--target 0.98] [--min-support 30] [--min-estimated 30] [--trust <prefix>=<class> ...] [--profile <file> ...] [--exact-bar [--group <tagPrefix>]] [--json]
 
 Per gate: the evidence grade, rows, rows of an older configuration, then for the current
-configuration labelled, unselected, consequence, observed accuracy,
+configuration labelled, unselected, consequence, targeted-only, observed accuracy,
 expected accuracy (mean stated confidence on the labelled rows), posture, ECE, Brier, the
 act bar (conservative, and the point estimate's) and its coverage, models seen, failed-open
 rows by error class, cost and mean latency; then one line per gate saying what its grade
 rests on, one saying where to act, and for a battery how often its verdicts saturate.
 
+  --dir <dir>          Read ledger.jsonl and, when present, gate.lock.json.
+  --ledger <file>      Override the directory's ledger instead of giving <ledger>.
+  --lock <file>        Use the locked gate, promise, plan, label sources and model pin.
   --gate <id>          Only this gate (and its battery members, if any).
   --target <p>         What acting above the bar must deliver, and the promise a planned
                        sample is read against for a measured grade. Default 0.98.
@@ -61,7 +76,7 @@ rests on, one saying where to act, and for a battery how often its verdicts satu
   --min-estimated <n>  Labelled unselected rows an estimated grade needs. Default 30.
   --trust <p>=<c>      Read labels whose source starts <p> (channel:kind or channel:*) as
                        trust class <c>: blind, census, moment, consequence or unknown.
-                       Repeatable; laid over the defaults.
+                       Repeatable. Only without a lock.
   --profile <file>     A calibration profile ("ratchet profile build") a gate may borrow a
                        bar from until its own labels grade it estimated: the first that
                        matches the model of its newest answered row and its question kind.
@@ -73,7 +88,7 @@ rests on, one saying where to act, and for a battery how often its verdicts satu
                        field to each gate in --json.
   --group <prefix>     With --exact-bar: rows sharing a tag that starts <prefix> (for
                        example session:) are one observation, so the bound counts groups.
-                       Refused without --exact-bar.
+                       Defaults to the locked plan's prefix. Refused without --exact-bar.
   --json               JSON instead of markdown tables.
 
 The defaults are the ones Gate.report() and Engine.report() use (REPORT_DEFAULTS).
@@ -85,7 +100,8 @@ counted in their own column and read by nothing else.
 
 The grade is the strongest the rows support. measured: the first acts of the gate's
 current shadow phase, fixed before their labels were read, reached --target by an exact
-95% lower bound with no wrong act; the only grade that can promote a gate. estimated: a
+lower bound (default 95%, no wrong act); the only grade that can promote a gate.
+backtested: the same test on a sealed historical sample, shadow only. estimated: a
 95% Wilson interval on at least --min-estimated labelled unselected rows of trusted
 sources recorded under the gate's current policy, rubric and evidence version, read again
 at every look, so not a promise. borrowed: a profile's bar for --target, lent until the
@@ -112,7 +128,7 @@ const POSTURE_MARGIN = 0.02;
 export type Posture = "underconfident" | "overconfident" | "calibrated";
 
 /** The levers a report reads every gate with; unset, each is `REPORT_DEFAULTS`. */
-export interface ReportOptions {
+export interface ReportOptions extends Omit<EvidenceInput, "path" | "gate" | "target"> {
   /** What acting above the bar must deliver, and the promise a measured grade is read against. */
   readonly target?: number;
   /** Labelled rows the bar needs at or above it. */
@@ -127,7 +143,7 @@ export interface ReportOptions {
   readonly exact?: { readonly group?: { readonly tagPrefix: string } };
 }
 
-export interface GateReport extends ActBar {
+export interface GateReport extends ActBar, GradeReading {
   readonly gate: string;
   /** Set on a battery member's rows: the gate whose battery it belongs to. */
   readonly memberOf?: string;
@@ -149,6 +165,10 @@ export interface GateReport extends ActBar {
   readonly unselected: number;
   /** Labelled answers inferred from what happened next; counted here and nowhere else. */
   readonly consequence: number;
+  /** Labelled only through a targeted review queue. No scorer reads these rows. */
+  readonly targeted: number;
+  /** Imported cases excluded because their selection was targeted or unknown. */
+  readonly selectedCases?: number;
   /**
    * Labelled answers whose source is present but malformed or unregistered: counted and named
    * so a typo in a source cannot make labels vanish silently, read by nothing else (e2e T4-09).
@@ -168,12 +188,6 @@ export interface GateReport extends ActBar {
    * `actAbove`), `pointFitted` the point estimate's bar, `fittedFrom` and `fitRows` the rows
    * both were fitted on (absent when no label from a trusted source exists).
    */
-  /**
-   * What kind of evidence stands behind the gate (`gradeOf`): measured against `--target`,
-   * else estimated, borrowed or none. A battery member grades no better than estimated, since
-   * its rows are features of the battery's decision.
-   */
-  readonly grade: EvidenceGrade;
   /** On a battery gate: how often its combined verdicts saturate. */
   readonly battery?: BatteryReadout;
   /** Only with `--exact-bar`: the exact bar beside the act bar above, which it does not replace. */
@@ -193,7 +207,7 @@ export interface GateReport extends ActBar {
   readonly meanLatencyMs: number;
 }
 
-export interface LedgerReport {
+export interface LedgerReport extends Pick<EvidenceInput, "plan" | "model"> {
   readonly ledger: string;
   readonly rows: number;
   readonly target: number;
@@ -219,10 +233,15 @@ export function summariseGate(group: GateGroup, opts: ReportOptions): GateReport
   const trust = trustRegistry(opts.labelTrust);
   // Calibration counts and figures read the current configuration, as the bar and the grade
   // do; operations read every row, and an unregistered source is flagged wherever it appears.
-  const { current, older } = currentConfiguration(rows);
-  const strays = group.memberOf === undefined ? strayQuestions(rows) : [];
+  const { current } = currentConfiguration(rowsForPlan(rows, opts));
+  const strays = group.memberOf === undefined && !opts.configuration ? strayQuestions(rows) : [];
   // Moment labels grade the oracle but fit nothing; consequence labels are only counted.
-  const scored = scoredFromLedger(current, { sources: COUNTED_SOURCES, trust });
+  const filter = { trust, ...(opts.plan ? { sources: opts.plan.sources } : {}) };
+  const scored = scoredFromLedger(current, { sources: COUNTED_SOURCES, ...filter });
+  const targeted = current.filter(
+    (r) => !r.failedOpen && !isFixed(r) && targetedOnly(r, filter),
+  ).length;
+  const selectedCases = current.filter((r) => r.outcome && isSelectedCase(r)).length;
   const consequence = scoredFromLedger(current, { sources: ["consequence"], trust }).length;
   const unregistered = scoredFromLedger(rows, { sources: ["unregistered"], trust }).length;
   const unregisteredSources = [
@@ -234,22 +253,8 @@ export function summariseGate(group: GateGroup, opts: ReportOptions): GateReport
       ),
     ),
   ].sort();
-  const unselected = scoredFromLedger(current, { unselectedOnly: true, trust });
-  const { bar, grade, battery } = groupEvidence(group, trust, {
-    ...(opts.target !== undefined ? { target: opts.target } : {}),
-    ...(opts.minSupport !== undefined ? { minSupport: opts.minSupport } : {}),
-    ...(opts.minEstimated !== undefined ? { minEstimated: opts.minEstimated } : {}),
-    ...(opts.profiles !== undefined ? { profiles: opts.profiles } : {}),
-  });
-  const exact =
-    opts.exact === undefined
-      ? undefined
-      : exactBarFor(rows, {
-          trust,
-          target: opts.target ?? REPORT_DEFAULTS.target,
-          minSupport: opts.minSupport ?? REPORT_DEFAULTS.minSupport,
-          ...(opts.exact.group !== undefined ? { group: opts.exact.group } : {}),
-        });
+  const unselected = scoredFromLedger(current, { unselectedOnly: true, ...filter });
+  const { bar, grade, backtest, battery, exact } = groupEvidence(group, trust, opts);
   const accuracy = scored.length > 0 ? mean(scored.map((s) => (s.correct ? 1 : 0))) : undefined;
   const expected = scored.length > 0 ? mean(scored.map((s) => s.confidence)) : undefined;
   const expectedAll = expectedAccuracy(current.filter((r) => !isFixed(r)));
@@ -259,11 +264,13 @@ export function summariseGate(group: GateGroup, opts: ReportOptions): GateReport
     gate: group.key,
     ...(group.memberOf !== undefined ? { memberOf: group.memberOf } : {}),
     rows: rows.length,
-    older: older.length,
+    older: rows.length - current.length,
     requests: new Set(rows.map(requestIdOf)).size,
     labelled: scored.length,
     unselected: unselected.length,
     consequence,
+    targeted,
+    ...(selectedCases > 0 ? { selectedCases } : {}),
     unregistered,
     unregisteredSources,
     ...(accuracy !== undefined ? { accuracy } : {}),
@@ -275,6 +282,7 @@ export function summariseGate(group: GateGroup, opts: ReportOptions): GateReport
     ...(scored.length > 0 ? { ece: ece(scored), brier: brier(scored) } : {}),
     ...bar,
     grade,
+    ...(backtest !== undefined ? { backtest } : {}),
     ...(battery !== undefined ? { battery } : {}),
     ...(exact !== undefined ? { exact } : {}),
     ...(strays.length > 0 ? { strays } : {}),
@@ -306,7 +314,9 @@ export function buildReport(
   return {
     ledger,
     rows: rows.length,
-    target: opts.target ?? REPORT_DEFAULTS.target,
+    target: opts.plan?.target ?? opts.target ?? REPORT_DEFAULTS.target,
+    ...(opts.plan !== undefined ? { plan: opts.plan } : {}),
+    ...(opts.model !== undefined ? { model: opts.model } : {}),
     minSupport: opts.minSupport ?? REPORT_DEFAULTS.minSupport,
     minEstimated: opts.minEstimated ?? REPORT_DEFAULTS.minEstimated,
     ...(opts.labelTrust !== undefined ? { labelTrust: opts.labelTrust } : {}),
@@ -323,9 +333,11 @@ export function renderReport(r: LedgerReport): string {
   out.push(`# ratchet report: ${r.ledger}`, "");
   out.push(
     `${plural(r.rows, "row")} in ${plural(r.gates.length, "gate")}. Act bars keep a ${pct(r.target)} promise at the lower end of a 95% Wilson interval, with at least ${r.minSupport} labelled rows at or above them.`,
-    r.target < 1
-      ? `Grades: measured on a planned sample for a ${pct(r.target)} promise (exact 95% bound, no wrong act allowed); estimated on at least ${r.minEstimated} labelled unselected rows of the current configuration (95% Wilson interval).`
-      : `Grades: no planned sample can bound a 100% promise, so none is measured; estimated on at least ${r.minEstimated} labelled unselected rows of the current configuration (95% Wilson interval).`,
+    r.plan
+      ? `${describePlan(r.plan, r.model)}. Estimated needs ${r.minEstimated} labelled unselected rows.`
+      : r.target < 1
+        ? `Grades: measured on a planned sample for a ${pct(r.target)} promise (exact 95% bound, no wrong act allowed); estimated on at least ${r.minEstimated} labelled unselected rows of the current configuration (95% Wilson interval).`
+        : `Grades: no planned sample can bound a 100% promise, so none is measured; estimated on at least ${r.minEstimated} labelled unselected rows of the current configuration (95% Wilson interval).`,
   );
   const overrides = Object.entries(r.labelTrust ?? {});
   if (overrides.length > 0) {
@@ -347,6 +359,7 @@ export function renderReport(r: LedgerReport): string {
         "labelled",
         "unselected",
         "consequence",
+        "targeted only",
         "observed",
         "expected",
         "posture",
@@ -366,6 +379,7 @@ export function renderReport(r: LedgerReport): string {
         String(g.labelled),
         String(g.unselected),
         String(g.consequence),
+        String(g.targeted),
         pct(g.accuracy),
         pct(g.expectedAccuracy),
         g.posture ?? "-",
@@ -398,7 +412,11 @@ export function renderReport(r: LedgerReport): string {
     ),
   );
   out.push("", "## Evidence", "");
-  for (const g of r.gates) out.push(`- ${name(g)}: ${describeGrade(g.grade)}`);
+  for (const g of r.gates) {
+    out.push(`- ${name(g)}: ${describeGrade(g.grade)}`);
+    if (g.backtest && g.grade.kind !== "backtested")
+      out.push(`  - ${describeBacktest(g.backtest)}`);
+  }
   const levers = { target: r.target, minSupport: r.minSupport, minEstimated: r.minEstimated };
   out.push("", "## Act bars", "");
   for (const g of r.gates) {
@@ -433,7 +451,8 @@ export function renderReport(r: LedgerReport): string {
   out.push(
     "",
     "Grade is the kind of evidence behind a gate: measured (a planned sample reached the " +
-      "promise by an exact bound, the only grade that can promote a gate), estimated (an " +
+      "promise by an exact bound, the only grade that can promote a gate), backtested " +
+      "(a sealed historical sample passed the same test, shadow only), estimated (an " +
       "interval on labelled unselected rows of the current policy, rubric and evidence " +
       "version, looked at again with every label, so not a promise), borrowed (evidence that " +
       "is not this gate's labels, shadow only) or none. " +
@@ -445,7 +464,11 @@ export function renderReport(r: LedgerReport): string {
       "is not a bar to act at; coverage is the share of the fitted rows at or above the act " +
       'bar; "none" means no bar held. ' +
       'Rows fitted on "all" were selected by the engine\'s own confidence, so treat that bar ' +
-      "as a fallback. Only blind, census and unsourced labels fit a bar; consequence counts " +
+      "as a fallback. " +
+      (r.plan
+        ? "Only the plan's label sources fit a bar. "
+        : "Only blind, census and unsourced labels fit a bar. ") +
+      "Targeted only counts reviews from denied or nominated queues alone, excluded from fits and estimates. Consequence counts " +
       "labels inferred from what happened next, which no other column reads. " +
       "Fixed rows were decided by a floor or an allowlist without a call; " +
       "they remain in operational counts but never in calibration or fitted thresholds." +
@@ -464,25 +487,23 @@ export function report(argv: readonly string[]): Promise<CommandResult> {
     const p = parseArgs(
       argv,
       {
-        values: ["gate", "target", "min-support", "min-estimated", "group"],
+        values: [...EVIDENCE_FLAGS, "gate", "target", "min-support", "min-estimated", "group"],
         booleans: ["json", "help", "exact-bar"],
         lists: ["trust", "profile"],
       },
       "report",
     );
     if (p.booleans.has("help")) return { exitCode: 0, output: REPORT_USAGE };
-    const path = ledgerPath(p, "report");
-    const target =
-      numberFlag(p, "target", { min: 0, max: 1, above: true }, "report") ?? REPORT_DEFAULTS.target;
+    const { path, ...input } = await evidenceInput(p, "report");
+    const target = input.target ?? REPORT_DEFAULTS.target;
     const minSupport =
       numberFlag(p, "min-support", { min: 1, integer: true }, "report") ??
       REPORT_DEFAULTS.minSupport;
     const minEstimated =
       numberFlag(p, "min-estimated", { min: 1, integer: true }, "report") ??
       REPORT_DEFAULTS.minEstimated;
-    const gate = p.values.get("gate");
     const exactBar = p.booleans.has("exact-bar");
-    const group = p.values.get("group");
+    const group = p.values.get("group") ?? (exactBar ? input.plan?.group?.tagPrefix : undefined);
     if (group !== undefined && !exactBar) {
       throw new CliError("--group only applies with --exact-bar", "report");
     }
@@ -499,12 +520,12 @@ export function report(argv: readonly string[]): Promise<CommandResult> {
     const profiles = await readProfiles(p, "report");
     const rows = await loadLedger(path, "report");
     const r = buildReport(path, rows, {
+      ...input,
       target,
       minSupport,
       minEstimated,
       ...(labelTrust !== undefined ? { labelTrust } : {}),
       ...(profiles !== undefined ? { profiles } : {}),
-      ...(gate ? { gate } : {}),
       ...(exactBar ? { exact: group !== undefined ? { group: { tagPrefix: group } } : {} } : {}),
     });
     const output = p.booleans.has("json") ? `${JSON.stringify(r, null, 2)}\n` : renderReport(r);

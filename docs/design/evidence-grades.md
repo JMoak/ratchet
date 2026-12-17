@@ -7,16 +7,16 @@ invariants in `AGENTS.md` decide. Where it conflicts with either, it is wrong.*
 
 ## Why
 
-The engine today says nothing useful about a gate until a planned acceptance sample completes,
-which at a 98% promise is 149 clean acts. On the keywork pilot that is months, and the one
+When this work began the engine said little about a gate until a planned acceptance sample
+completed, which at a 98% promise is 149 clean acts. On the keywork pilot that is months, and the one
 published shadow deployment of a decision router in a coding agent was removed before it earned
 anything. Meanwhile a fixed 0.95 bar acted on nothing because the model put routine calls at
 0.72 to 0.89. The gate was honest and useless.
 
 This milestone makes the shadow period informative without weakening what enforce means:
 
-- every number the engine prints carries a **grade** (measured, estimated, borrowed), its
-  provenance and its date, and only a measured grade can flip a gate to enforce;
+- every number the engine prints carries a **grade** (measured, backtested, estimated, borrowed or
+  none), its provenance and its date, and only a measured grade can flip a gate to enforce;
 - a new gate starts from a **profile** (calibration borrowed from other ledgers of the same
   model and question kind) instead of a guess, in shadow;
 - a **second opinion** from a different model turns every row into a pair, so disagreement
@@ -38,8 +38,12 @@ This milestone makes the shadow period informative without weakening what enforc
 
 ## Definitions
 
-- **measured**: an exact one-sided Clopper-Pearson lower bound on a sample fixed before any of
-  its labels were read (`src/acceptance.ts`). The only grade with a promise attached.
+In descending order, `measured > backtested > estimated > borrowed > none`.
+
+- **measured** means the first eligible acts of a prospective shadow phase passed the planned
+  exact one-sided Clopper-Pearson test (`src/acceptance.ts`). Only this grade can promote.
+- **backtested** means the same test passed on a sealed historical holdout, read by one
+  configuration. It can rule a candidate in for a prospective test. Shadow only.
 - **estimated**: a Wilson interval on labelled unselected rows of trusted sources, recorded under
   the gate's current configuration (its newest row's evidence version, a policy its newest
   request used, and each question at the newest policy and rubric recorded for its own id, so a
@@ -51,10 +55,10 @@ This milestone makes the shadow period informative without weakening what enforc
 - **borrowed**: a bar or a bound from evidence that is not this gate's labels: a profile from
   other ledgers, or disagreement between two judges of different model families. Shadow only.
 - **none**: fewer rows than any grade needs; the reason is stated.
-- **unselected row**: a labelled row the oracle's own confidence did not choose: shadow rows
-  and blind audits, with a label from a trusted source. Fitting and acceptance read only these.
-  A chain's retries (`chain:attempt:<n>`, n of 2 or more) are not unselected: only a held-back
-  earlier attempt sent their state back.
+- **unselected row** means a shadow row or a blind audit with a label the trust filter admits.
+  A chain's retries, a targeted or undescribed import, sealed history and a row whose only
+  admitted labels came through targeted review queues are left out of estimates and fits on
+  unselected rows. A fixed sample is drawn before any labels are read.
 - **disagreement**: on rows with two members from different model families, the share whose
   leading answers differ. At least one of the two is wrong on each, so it bounds from below the
   share of rows on which at least one judge is wrong, regardless of correlation. It is not the
@@ -71,6 +75,44 @@ This milestone makes the shadow period informative without weakening what enforc
   one-sided 97.5% bound, reaches the promise). The
   point estimate's bar is reported beside it for reading, never as one to act at.
 
+## One look at history
+
+The [cases design](cases.md#shadow-freeze-and-what-each-earns) separates three claims. A
+development set can tell us where to put the bar. We can look again after each change, which
+is why its grade stops at `estimated`. A sealed set can tell us whether the gate we chose
+would have kept its promise on history. Only decisions faced after the configuration was
+fixed can show how it fares in the deployment in which it will act.
+
+The first import orders groups by the time of their first decision and seals the most
+recent groups when there are [enough to split](../cli.md#ingest). They supply no fit and
+no estimate. After a freeze, `evaluateHoldout` draws the first eligible acts there in ledger
+order, counting repeated states once and applying the plan's cap per group. A missing
+label holds its slot. The plan fixes the sample size, admitted sources, adjudication rule,
+confidence and errors allowed, just as for promotion. A pass says how many acts agreed
+with the record, in how many groups, with what lower bound and on whose labels. The
+calculation assumes independent groups and correct labels. A failure can save the wait
+for a prospective sample.
+
+Why only `backtested`? The date of the label is beside the point. The ledger can show which
+gate read a case first. It cannot show that the author never saw the answer while writing
+the rubric, or that the old traffic describes what comes next. A late replay still carries
+`origin:history` and never enters a prospective sample.
+
+Why one configuration? [Section 17 of the simulation tables][one-look] gives the exact
+arithmetic. At exactly 98% precision the chance of 149 clean acts is 4.9%.
+Try twenty independent candidates on that holdout and the chance at least one passes is
+63.6%. Even with half their errors shared it is 22.2%. Counting the looks cannot restore
+the original test.
+
+`priorReaders` in `src/ledger/evidence.ts` checks the gate's whole ledger history for earlier
+reads of the same `case:` tags under another rubric, evidence version, policy or model.
+Even a row that never acted or got a label can give a look away. Resuming the first reader
+keeps its test. A later reader gets a count of earlier configurations and no grade from that
+holdout. A second confirmation needs fresh cases. Keep the gate id and ledger together,
+since neither a renamed gate nor a new ledger can tell that those cases were seen elsewhere.
+
+[one-look]: ../sim-results.md#17-a-holdout-read-more-than-once-149-clean-acts-at-a-98-promise-several-candidates
+
 ## Configuration philosophy
 
 This is a tool. Every behaviour below has a lever, the lever has a documented default, and the
@@ -78,7 +120,8 @@ default is the honest one, not the convenient one. Levers live at three levels a
 wins: `EngineOptions` (fleet default), `GateSpec` (per gate), and per call where a per-call
 override makes sense. CLI commands expose the same levers as flags with the same names and
 defaults: the report levers (promise 0.98, support 30, estimated 30) are one exported constant,
-`REPORT_DEFAULTS`, read by `Gate.report()`, `Engine.report()`, `report`, `check` and `trail`. A lever that changes a gate's evidence (what counts as a label, which rows fit, the
+`REPORT_DEFAULTS`, read by `Gate.report()`, `Engine.report()`, `report`, `check` and `trail`.
+A lever that changes a gate's evidence (what counts as a label, which rows fit, the
 strategy) is called out in `CHANGELOG.md` and the docs say to bump `evidenceVersion`.
 
 Levers never hide: a report prints the effective value of every lever that shaped a number.
@@ -116,11 +159,16 @@ A trust class per source:
 
 | class | meaning | examples | fits a bar | feeds acceptance | feeds estimated |
 | --- | --- | --- | --- | --- | --- |
-| `blind` | judged before the model's answer was shown | `review:blind`, `review:blind:<name>` | yes | yes | yes |
-| `census` | a person answered every ask in the moment, so the label is the population | `keywork:person`, `claude-code:person`, `codex:person` | yes | yes | yes |
-| `moment` | a person answered after seeing the model's answer or suggestion | `desk:assisted` | no | no | yes |
-| `consequence` | inferred from what happened next | `accepted:*`, `reverted:*`, `silence:*` | no | no | no, own column |
-| `unknown` | no source, or an unregistered prefix | legacy rows | as today | as today | yes |
+| `blind` | a review given unaided | `review:blind`, `case:blind:<source>` | yes | yes | yes |
+| `census` | a direct answer given unaided | `keywork:person`, `claude-code:person`, `codex:person`, `case:census:<source>` | yes | yes | yes |
+| `moment` | assisted or exposure unknown | `desk:assisted`, `case:assisted:<source>` | no | no | no by default |
+| `consequence` | inferred or observed later | `accepted:*`, `reverted:*`, `silence:*`, `case:inferred:<source>`, `case:outcome:<source>` | no | no | no |
+| `unknown` | no source | legacy rows | yes | yes | yes |
+| `unregistered` | malformed or unrecognised source | `sms:reply` | no | no | no |
+
+These are the SDK defaults. A gate file can name only blind and census, by default both.
+[The route and exposure](../cli.md#label-sources-and---trust) determine an import's class.
+The selection determines which population the answers describe.
 
 `unknown` keeps today's behaviour exactly, so existing ledgers, fixtures and tests do not move.
 The registry is a `ReadonlyMap<string, TrustClass>` keyed by `channel:kind` prefix, with
@@ -133,7 +181,7 @@ labels are counted; they never enter `fitThreshold` or `evaluateAcceptance`.
 
 Tests: pairing across rows by key; `upgrade()` on a pre-key ledger; correlation on a seeded
 two-member ensemble against the known simulated rho; each trust class in and out of fitting;
-an unregistered prefix behaving as `unknown`.
+an unregistered prefix kept apart from an absent source.
 
 ### WP2. The evidence grade (one producer, every consumer)
 
@@ -143,10 +191,13 @@ New `src/ledger/evidence.ts`:
 export type EvidenceGrade =
   | { kind: "measured"; plan: ResolvedPlan; lowerBound: number; errors: number;
       sampleSize: number; sources: SourceCounts; at: string }
+  | { kind: "backtested"; plan: ResolvedPlan; lowerBound: number; errors: number;
+      sampleSize: number; groups: number; sources: SourceCounts; at: string }
   | { kind: "estimated"; accuracy: number; lower: number; upper: number; n: number;
-      confidence: number; sources: SourceCounts; at: string }
-  | { kind: "borrowed"; via: BorrowedVia; at: string }
-  | { kind: "none"; reason: string; labelled: number; unselected: number };
+      confidence: number; sources: SourceCounts; at: string; history?: number; older?: number }
+  | { kind: "borrowed"; via: BorrowedVia; at: string; stale?: true }
+  | { kind: "none"; reason: string; labelled: number; unselected: number;
+      targeted?: number; older?: number };
 
 export type BorrowedVia =
   | { type: "profile"; profileHash: string; bar: number; donor: ProfileProvenance }
@@ -159,7 +210,9 @@ export type MeasuredGrade = Extract<EvidenceGrade, { kind: "measured" }>;
 with `opts` carrying the acceptance plan (if any), `minEstimated` (default 30 labelled
 unselected rows), `confidence` (default 0.95), the trust filter, and an optional profile.
 `SourceCounts` is labelled rows by trust class. `wilsonInterval(p, n, confidence)` joins
-`wilsonLower`.
+`wilsonLower`. With the third argument `true`, `gradeOf` returns the grade and a separate
+`backtest` when there is one, so a test still collecting, awaiting labels, failed or refused
+a second look can be reported. A prospective pass takes precedence over a historical pass.
 
 Consumers, all through this one type:
 
@@ -169,19 +222,20 @@ Consumers, all through this one type:
   `"unselected" | "all"` everywhere (the `"labelled"` spelling in `check` goes), and both report
   and check carry `grade`.
 - `ratchet report` prints a `grade` column and a provenance line per gate; `--json` carries the
-  union. `ratchet check` gains `--require <measured|estimated>` (default `measured` when
-  `--promise` is given) and fails with exit 1 when the grade is weaker.
+  union. `ratchet check --require measured|backtested|estimated` fails with exit 1 when the
+  grade is weaker. By default the newest row's mode decides, measured in enforce and estimated
+  in shadow. [`--dir` or `--lock`](../cli.md#reading-a-frozen-gate) supplies the frozen gate's
+  plan, configuration, phase boundary and any recorded pin to all three ledger readers.
 - `ratchet trail` prints the grade sentence on each gate's bar line; the viewer's gate strip
   shows it (WP6).
 - `Engine.report` exposes the grade per question.
 
-Rendering rules (the human-factors findings): the three words are never in one column with
-one another's numbers; measured always prints its date and sample size; borrowed always names
-the donor and prints "0 rows here"; disagreement prints as "at least N% wrong on this slice";
-estimated prints its interval width and "not a planned sample". Disagreement prints as "A and B
-disagree on N% of M pairs, so at least one of the two judges is wrong on at least N% of them; this is not this
-gate's error rate" (it printed "at least N% wrong on this slice" until wave 2 of the end-to-end
-evaluation, which a reader took for the gate's error).
+Rendering rules (the human-factors findings). Give the grade before its numbers. Measured
+prints its date and sample size. Backtested adds groups, the assumptions behind the bound and
+"historical evidence, shadow only". Estimated prints its interval width, how many rows came
+from history when any did, and "not a planned sample". A profile names its donor and prints
+"0 rows here". Disagreement bounds the share of pairs on which at least one judge is wrong.
+The sentence says explicitly whose error rate cannot be read from it.
 
 Tests: a fixture ledger that yields each grade; promotion refused at the type level (a
 compile-time test with `@ts-expect-error`) and at runtime on an estimated grade; `check
@@ -237,6 +291,10 @@ Status (2026-11-12): of this package, `disagreement(rows)` is built (in `calibra
 `report`, `check --max-disagreement`, audits on by default, the band warning and oracle kinds
 are planned and not yet built. Until they are, a caller passes `disagreement(rows).via` to
 `gradeOf` as `borrowed`.
+
+The [file path](../cli.md#referee) now has a separate `referee` command. It pairs two gates'
+decision rows on the same question and state, prints disagreement as borrowed evidence and
+nominates contradictions for blind review. The primary gate's verdict is unchanged.
 
 **Second opinion (planned).** `EngineOptions.secondOpinion?: { oracle: Oracle; mode?: "always" |
 "when-unsure"; correlation?: number }` and the same on `GateSpec`. When set and a gate declares

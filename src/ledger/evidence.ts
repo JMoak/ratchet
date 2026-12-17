@@ -5,8 +5,9 @@
  * has earned.
  *
  * - measured: an exact one-sided (Clopper-Pearson) lower bound on a planned sample fixed
- *   before any of its labels was read (`acceptance.ts`). The only grade with a promise
- *   attached, and the only one that promotes a gate.
+ *   before any of its labels was read (`acceptance.ts`). Only this grade promotes a gate.
+ * - backtested: the same exact test on a sealed historical holdout. Shadow only, since
+ *   the ledger cannot establish that the author never saw those answers.
  * - estimated: a Wilson interval on labelled unselected rows of trusted sources. Those rows
  *   are read again at every look, so the interval's nominal coverage is not its real one
  *   (optional stopping). It may raise a bar, widen a band, demote or schedule a plan; it never
@@ -22,10 +23,21 @@ import {
   type AcceptancePlan,
   type AcceptanceResult,
   evaluateAcceptance,
+  evaluateHoldout,
+  isPlannedAct,
   type ResolvedPlan,
+  resolvePlan,
 } from "../acceptance.ts";
-import { isUnselected, modelFamily, wilsonInterval } from "./calibration.ts";
-import { type DecisionRecord, decisionRows, settledWithoutAnswer } from "./ledger.ts";
+import type { RolloutCheckpoint } from "../rollout.ts";
+import { isUnselected, modelFamily, targetedOnly, wilsonInterval } from "./calibration.ts";
+import { adjudicateRows } from "./labels.ts";
+import {
+  carriesStartWitness,
+  type DecisionRecord,
+  decisionRows,
+  settledWithoutAnswer,
+} from "./ledger.ts";
+import { caseTagOf, isHistory, isHoldout, isSelectedCase } from "./origin.ts";
 import {
   admits,
   DEFAULT_TRUST,
@@ -82,7 +94,7 @@ export const configurationOf = (r: DecisionRecord): Configuration => ({
   ...(r.evidenceVersion !== undefined ? { evidenceVersion: r.evidenceVersion } : {}),
 });
 
-const sameConfiguration = (r: DecisionRecord, c: Configuration): boolean =>
+export const sameConfiguration = (r: DecisionRecord, c: Configuration): boolean =>
   r.policyHash === c.policyHash &&
   r.questionHash === c.questionHash &&
   r.evidenceVersion === c.evidenceVersion;
@@ -219,6 +231,32 @@ export type BorrowedVia =
       readonly models: readonly [string, string];
     };
 
+interface ExactEvidence {
+  readonly plan: ResolvedPlan;
+  readonly lowerBound: number;
+  readonly errors: number;
+  readonly sampleSize: number;
+  readonly sources: SourceCounts;
+  readonly at: string;
+}
+
+/** A sealed replay can be worth reporting even when a different grade is stronger.
+ * Until settled, expose the fixed draw in ledger order for blind review. A re-read has none. */
+export type Backtest =
+  | {
+      readonly status: "re-read";
+      readonly plan: ResolvedPlan;
+      readonly priorConfigurations: number;
+    }
+  | (Extract<AcceptanceResult, { status: "collecting" }> & { readonly sample: readonly string[] })
+  | Extract<AcceptanceResult, { status: "awaiting-labels" }>
+  | (ExactEvidence & { readonly status: "passed" | "failed"; readonly groups: number });
+
+export interface GradeReading {
+  readonly grade: EvidenceGrade;
+  readonly backtest?: Backtest;
+}
+
 /**
  * Every grade with evidence behind it carries `at`: how old that evidence is, not when it was
  * read. For measured, the label that completed the planned sample; for estimated, the newest
@@ -228,15 +266,8 @@ export type BorrowedVia =
  * otherwise, so the date a reader needs is the evidence's age.
  */
 export type EvidenceGrade =
-  | {
-      readonly kind: "measured";
-      readonly plan: ResolvedPlan;
-      readonly lowerBound: number;
-      readonly errors: number;
-      readonly sampleSize: number;
-      readonly sources: SourceCounts;
-      readonly at: string;
-    }
+  | (ExactEvidence & { readonly kind: "measured" })
+  | (ExactEvidence & { readonly kind: "backtested"; readonly groups: number })
   | {
       readonly kind: "estimated";
       readonly accuracy: number;
@@ -246,6 +277,8 @@ export type EvidenceGrade =
       readonly confidence: number;
       readonly sources: SourceCounts;
       readonly at: string;
+      /** Of the rows read, those replayed from history. Absent when none. */
+      readonly history?: number;
       /**
        * Labelled unselected rows of trusted sources recorded under an older configuration
        * (policy, rubric or evidence version), which the estimate did not read. Absent when none.
@@ -271,6 +304,11 @@ export type EvidenceGrade =
       readonly labelled: number;
       /** Of those, the unselected ones. */
       readonly unselected: number;
+      /**
+       * Of the labelled rows, those whose admitted labels all came through a targeted review
+       * queue (`targetedOnly`), so that nothing read them. Absent when none.
+       */
+      readonly targeted?: number;
       /** Labelled unselected rows under older configurations, not read. Absent when none. */
       readonly older?: number;
     };
@@ -281,7 +319,13 @@ export type MeasuredGrade = Extract<EvidenceGrade, { kind: "measured" }>;
 export type GradeKind = EvidenceGrade["kind"];
 
 /** Strongest first: the order `gradeOf` prefers and `ratchet check --require` compares in. */
-export const GRADE_KINDS: readonly GradeKind[] = ["measured", "estimated", "borrowed", "none"];
+export const GRADE_KINDS: readonly GradeKind[] = [
+  "measured",
+  "backtested",
+  "estimated",
+  "borrowed",
+  "none",
+];
 
 /** True when `grade` is at least as strong as `kind`. */
 export const atLeast = (grade: EvidenceGrade, kind: GradeKind): boolean =>
@@ -311,6 +355,10 @@ export interface GradeOptions extends TrustFilter {
   readonly plan?: AcceptancePlan | ResolvedPlan;
   /** With `plan`: only rows this model answered enter the sample, as a pinned rollout reads them. */
   readonly model?: string;
+  /** All policies and models, for checking prior reads and locating a freeze boundary. */
+  readonly gateHistory?: readonly DecisionRecord[];
+  /** With a frozen plan, earlier phases cannot supply fresh acts, even under the same policy. */
+  readonly checkpoint?: RolloutCheckpoint;
   /** Labelled unselected rows an estimated grade needs. Default 30. */
   readonly minEstimated?: number;
   /** Confidence of the estimated grade's Wilson interval. Default 0.95. */
@@ -318,7 +366,9 @@ export interface GradeOptions extends TrustFilter {
   /**
    * Trust classes whose labels an estimate reads. Default `TRUSTED_SOURCES`: blind, census and
    * unsourced labels. Consequence cannot be named: what happened next depends on what the gate
-   * let happen, so it cannot grade the gate.
+   * let happen, so it cannot grade the gate. Nor can unregistered: a label whose route nobody
+   * has stated is not known to be a person's answer. Both are refused when the grade is read,
+   * not only by the type, since a caller driven by JSON is not typed.
    */
   readonly sources?: readonly FitClass[];
   /** Evidence that is not this gate's labels, used only when nothing stronger exists. */
@@ -342,7 +392,8 @@ export interface GradeOptions extends TrustFilter {
 }
 
 /**
- * The best grade `rows` support, in order of preference: measured, estimated, borrowed, none.
+ * The best grade `rows` support, in order of preference: measured, backtested, estimated,
+ * borrowed, none. Ask for the readout to keep even a failed or incomplete backtest.
  * Rows are one gate's (or one question's), in ledger order.
  *
  * Measured needs an accepted planned sample: `acceptance` as a rollout evaluated it, or `plan`
@@ -355,14 +406,29 @@ export interface GradeOptions extends TrustFilter {
  * authority for its gate. The sample is the first acts of that phase whatever came after
  * them, so a measured grade is never read off a moving window.
  *
+ * Backtested needs the plan and the whole gate history. A rollout supplying a phase's
+ * `acceptance` alone cannot establish whether other configurations already saw its holdout.
+ *
  * Estimated needs `minEstimated` labelled unselected rows whose sources pass the filter, of the
  * current configuration (`currentConfiguration`): after a rubric, policy or evidence-version
  * change the old configuration's labels describe a gate that no longer answers, so they are
- * counted as `older` and never read. Borrowed is the caller's `borrowed`, used only when
+ * counted as `older` and never read. Unselected is decided by `isUnselected` alone, so a row
+ * labelled only through a targeted review queue is not read, and a `none` says how many there
+ * were (`targeted`). Borrowed is the caller's `borrowed`, used only when
  * neither exists, since it is not this gate's labels. Throws on an out-of-range lever or
  * malformed borrowed evidence.
  */
-export function gradeOf(rows: readonly DecisionRecord[], opts: GradeOptions = {}): EvidenceGrade {
+export function gradeOf(
+  rows: readonly DecisionRecord[],
+  opts: GradeOptions,
+  readout: true,
+): GradeReading;
+export function gradeOf(rows: readonly DecisionRecord[], opts?: GradeOptions): EvidenceGrade;
+export function gradeOf(
+  rows: readonly DecisionRecord[],
+  opts: GradeOptions = {},
+  readout = false,
+): EvidenceGrade | GradeReading {
   const minEstimated = opts.minEstimated ?? REPORT_DEFAULTS.minEstimated;
   const confidence = opts.confidence ?? 0.95;
   if (!Number.isSafeInteger(minEstimated) || minEstimated < 1) {
@@ -380,19 +446,28 @@ export function gradeOf(rows: readonly DecisionRecord[], opts: GradeOptions = {}
   const now = opts.now ?? (() => new Date().toISOString());
   const dated = (read: readonly DecisionRecord[]): string => newestLabel(read) ?? now();
 
-  const acceptance =
-    opts.acceptance ??
-    (opts.plan === undefined
+  const plan =
+    opts.acceptance !== undefined || opts.plan === undefined
       ? undefined
-      : evaluateAcceptance(plannedPhase(rows, opts.model), opts.plan, trust));
-  if (acceptance?.status === "accepted") {
-    const byId = new Map(rows.map((r) => [r.id, r]));
-    const sample = acceptance.sample.map((id) => {
-      const r = byId.get(id);
-      if (r === undefined) throw new Error(`planned act ${id} is not among the rows graded`);
-      return r;
-    });
-    return {
+      : "hash" in opts.plan
+        ? opts.plan
+        : resolvePlan(opts.plan);
+  const acceptance =
+    opts.acceptance ?? (plan && evaluateAcceptance(plannedPhase(rows, opts), plan, trust));
+  const backtest = plan && backtestOf(rows, opts, plan, trust, dated);
+  const finish = (grade: EvidenceGrade): EvidenceGrade | GradeReading =>
+    readout ? { grade, ...(backtest !== undefined ? { backtest } : {}) } : grade;
+  const claimed = opts.checkpoint?.format === 3 ? opts.checkpoint.accepted?.sample : undefined;
+  if (
+    acceptance?.status === "accepted" &&
+    (!claimed ||
+      (claimed.length === acceptance.sample.length &&
+        claimed.every((id, i) => id === acceptance.sample[i])))
+  ) {
+    const sample = sampleRows(rows, acceptance.sample, acceptance.plan, trust);
+    if (!sample.every(isPlannedAct))
+      throw new Error("an accepted sample contains an ineligible act");
+    return finish({
       kind: "measured",
       plan: acceptance.plan,
       lowerBound: acceptance.lowerBound,
@@ -400,24 +475,40 @@ export function gradeOf(rows: readonly DecisionRecord[], opts: GradeOptions = {}
       sampleSize: sample.length,
       sources: countSources(sample, trust),
       at: dated(sample),
-    };
+    });
+  }
+  if (backtest?.status === "passed") {
+    const { status: _status, ...evidence } = backtest;
+    return finish({ kind: "backtested", ...evidence });
   }
 
   const readable = (r: DecisionRecord): boolean =>
     r.outcome !== undefined &&
+    !(isHistory(r) && isHoldout(r)) &&
     !r.failedOpen &&
     !settledWithoutAnswer(r) &&
     admits(filter, r.outcome.source);
   const { current, older } = currentConfiguration(rows);
-  const labelled = current.filter(readable);
+  // As in Rollout, a disputed vote does not count against the shadow estimate while
+  // the plan is waiting for adjudication. A sealed answer is never used in an estimate.
+  const estimates =
+    opts.checkpoint === undefined || plan?.adjudication === undefined
+      ? current
+      : adjudicateRows(
+          current.filter((r) => !isHoldout(r) && !isSelectedCase(r)),
+          plan.adjudication,
+          filter,
+        );
+  const labelled = estimates.filter(readable);
   const unselected = labelled.filter((r) => isUnselected(r, filter));
   const stale = older.filter((r) => readable(r) && isUnselected(r, filter)).length;
   const olderCount = stale > 0 ? { older: stale } : {};
   const n = unselected.length;
   if (n >= minEstimated) {
     const accuracy = unselected.filter((r) => r.outcome?.correct === true).length / n;
+    const history = unselected.filter(isHistory).length;
     const { lower, upper } = wilsonInterval(accuracy, n, confidence);
-    return {
+    return finish({
       kind: "estimated",
       accuracy,
       lower,
@@ -426,28 +517,124 @@ export function gradeOf(rows: readonly DecisionRecord[], opts: GradeOptions = {}
       confidence,
       sources: countSources(unselected, trust),
       at: dated(unselected),
+      ...(history > 0 ? { history } : {}),
       ...olderCount,
-    };
+    });
   }
   const via = opts.borrowed;
   if (via !== undefined) {
     const at = opts.borrowedAt ?? (via.type === "profile" ? via.donor.lastAt : now());
-    return { kind: "borrowed", via, at, ...(opts.stale === true ? { stale: true as const } : {}) };
+    return finish({
+      kind: "borrowed",
+      via,
+      at,
+      ...(opts.stale === true ? { stale: true as const } : {}),
+    });
   }
-  return {
+  const targeted = labelled.filter((r) => targetedOnly(r, filter)).length;
+  const picked = current.filter((r) => r.outcome !== undefined && isSelectedCase(r)).length;
+  const selected =
+    labelled.filter((r) => !isSelectedCase(r) && !targetedOnly(r, filter)).length - n;
+  return finish({
     kind: "none",
-    reason: noneReason(labelled.length, n, minEstimated, stale),
+    reason: noneReason(selected, n, minEstimated, stale, targeted, picked),
     labelled: labelled.length,
     unselected: n,
+    ...(targeted > 0 ? { targeted } : {}),
     ...olderCount,
+  });
+}
+
+/** Count and date the labels that settled the sample, including a majority's winning votes. */
+function sampleRows(
+  rows: readonly DecisionRecord[],
+  ids: readonly string[],
+  plan: ResolvedPlan,
+  trust: TrustRegistry,
+): DecisionRecord[] {
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const drawn = ids.map((id) => {
+    const r = byId.get(id);
+    if (r === undefined) throw new Error(`planned act ${id} is not among the rows graded`);
+    return r;
+  });
+  return plan.adjudication === undefined
+    ? drawn
+    : adjudicateRows(drawn, plan.adjudication, { sources: plan.sources, trust });
+}
+
+/**
+ * The first configuration to see each case keeps its one look. Walk backwards, keeping
+ * only other reads before this configuration's first read of that case. Count distinct
+ * configurations, even when their rows did not act or were never labelled. Twenty looks
+ * at the 149-act test give a gate at 98% about a 64% chance of at least one pass.
+ */
+function priorReaders(history: readonly DecisionRecord[], held: readonly DecisionRecord[]): number {
+  const reader = held[0];
+  if (!reader) return 0;
+  const first = new Map<string, string>();
+  for (const r of held) {
+    const tag = caseTagOf(r);
+    if (tag !== undefined && !first.has(tag)) first.set(tag, r.id);
+  }
+  const earlier = new Set<string>();
+  const readers = new Set<string>();
+  for (let i = history.length - 1; i >= 0; i--) {
+    const r = history[i] as DecisionRecord;
+    if (r.gateId !== reader.gateId || !isHoldout(r)) continue;
+    const tag = caseTagOf(r);
+    if (tag === undefined) continue;
+    if (first.get(tag) === r.id) earlier.add(tag);
+    else if (earlier.has(tag) && (!sameConfiguration(r, reader) || r.model !== reader.model)) {
+      readers.add(JSON.stringify([r.questionHash, r.evidenceVersion, r.policyHash, r.model]));
+    }
+  }
+  return readers.size;
+}
+
+/** Only the newest configuration's sealed history can support a backtest. */
+function backtestOf(
+  rows: readonly DecisionRecord[],
+  opts: GradeOptions,
+  plan: ResolvedPlan,
+  trust: TrustRegistry,
+  dated: (read: readonly DecisionRecord[]) => string,
+): Backtest | undefined {
+  if (!rows.some(isHoldout)) {
+    return opts.checkpoint && opts.gateHistory?.some(isHoldout)
+      ? { status: "collecting", plan, acts: 0, sample: [] }
+      : undefined;
+  }
+  const decisions = decisionRows(rows);
+  const newest = decisions.at(-1);
+  if (!newest) return undefined;
+  const scope = configurationOf(newest);
+  const current = decisions.filter(
+    (r) => r.gateId === newest.gateId && sameConfiguration(r, scope),
+  );
+  const model =
+    opts.model ?? current.findLast((r) => !r.failedOpen && !settledWithoutAnswer(r))?.model;
+  const held = current.filter((r) => isHistory(r) && isHoldout(r) && r.model === model);
+  const priorConfigurations = priorReaders(opts.gateHistory ?? rows, held);
+  if (priorConfigurations > 0) return { status: "re-read", plan, priorConfigurations };
+  const result = evaluateHoldout(held, plan, trust);
+  if (result.status === "collecting" || result.status === "awaiting-labels") return result;
+  const sample = sampleRows(held, result.sample, plan, trust);
+  return {
+    status: result.status,
+    plan,
+    lowerBound: result.lowerBound,
+    errors: result.errors,
+    sampleSize: sample.length,
+    sources: countSources(sample, trust),
+    at: dated(sample),
+    groups: result.groups,
   };
 }
 
 /** The current phase's shadow rows, as `gradeOf` describes it. */
-function plannedPhase(
-  rows: readonly DecisionRecord[],
-  model: string | undefined,
-): DecisionRecord[] {
+function plannedPhase(rows: readonly DecisionRecord[], opts: GradeOptions): DecisionRecord[] {
+  const { model, checkpoint } = opts;
   const decisions = decisionRows(rows);
   const newest = decisions.at(-1);
   if (newest === undefined) return [];
@@ -458,6 +645,35 @@ function plannedPhase(
       sameConfiguration(r, configuration) &&
       (model === undefined || r.model === model),
   );
+  // A freeze can follow a development row of another policy. Find the boundary before
+  // filtering, in ledger order. On enforce, recover only the named promotion phase.
+  if (checkpoint?.format === 3) {
+    if (checkpoint.rejected) return [];
+    const history = opts.gateHistory ?? rows;
+    const from = checkpoint.accepted ? checkpoint.accepted.from : checkpoint.afterId;
+    // A shadow checkpoint with no anchor row says its phase began on an empty target. Honour it
+    // as `Rollout` does: only when the target's first row carries the witness for this scope and
+    // the checkpoint's nonce. Otherwise the checkpoint may belong to another ledger, and every
+    // row here would read as fresh evidence. (An accepted phase is checked by its sample's ids.)
+    if (
+      from === null &&
+      checkpoint.accepted === undefined &&
+      history[0] !== undefined &&
+      !(
+        checkpoint.emptyAnchor !== undefined &&
+        carriesStartWitness(history[0], checkpoint.scopeHash, checkpoint.emptyAnchor)
+      )
+    ) {
+      return [];
+    }
+    const start = from === null ? 0 : history.findIndex((r) => r.id === from) + 1;
+    const end = checkpoint.accepted
+      ? history.findIndex((r) => r.id === checkpoint.afterId) + 1
+      : history.length;
+    if ((from !== null && start === 0) || end <= start) return [];
+    const phase = new Set(history.slice(start, end).map((r) => r.id));
+    return scoped.filter((r) => phase.has(r.id) && r.mode === "shadow");
+  }
   let end = scoped.length;
   while (end > 0 && scoped[end - 1]?.mode === "enforce") end--;
   let start = end;
@@ -491,9 +707,15 @@ export function countSources(rows: readonly DecisionRecord[], trust: TrustRegist
 function gradeSources(sources: readonly FitClass[] | undefined): readonly FitClass[] {
   if (sources === undefined) return TRUSTED_SOURCES;
   if (sources.length === 0) throw new Error("sources must name at least one trust class");
+  // The type refuses both classes below, and a caller driven by JSON is not typed.
   for (const c of sources as readonly unknown[]) {
     if (!isTrustClass(c)) throw new Error(`unknown trust class "${String(c)}"`);
     if (c === "consequence") throw new Error("consequence labels never grade a gate");
+    if (c === "unregistered") {
+      throw new Error(
+        "unregistered labels never grade a gate: register their source in labelTrust",
+      );
+    }
   }
   return sources;
 }
@@ -533,19 +755,37 @@ const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" 
 const asOf = (at: string): string => `as of ${at.slice(0, 10)}`;
 const day = (at: string): string => at.slice(0, 10);
 
+/**
+ * Why no grade was earned: how many labelled unselected rows there are against how many an
+ * estimate needs, and what the other labelled rows are. A row labelled only through a targeted
+ * queue and a row replayed from a selected case are named apart from rows the oracle's
+ * confidence chose, because the remedy differs: a uniform review for the first, a declared
+ * selection for the second, shadow rows or audits for the third.
+ */
 function noneReason(
-  labelled: number,
+  selected: number,
   unselected: number,
   minEstimated: number,
   older: number,
+  targeted: number,
+  picked: number,
 ): string {
   const short = `${plural(unselected, "labelled unselected row")}${older > 0 ? " of the current configuration" : ""}; estimated needs ${minEstimated}`;
-  const selected = labelled - unselected;
   const chosen =
-    selected === 0
+    selected <= 0
       ? ""
       : `, and the other ${selected} labelled ${selected === 1 ? "row was" : "rows were"} chosen by the oracle's own confidence: label shadow rows or blind audits`;
-  return `${short}${chosen}${olderNote(older)}`;
+  const were = (n: number): string => `${n} labelled ${n === 1 ? "row was" : "rows were"}`;
+  const them = (n: number): string => (n === 1 ? "it" : "them");
+  const queued =
+    targeted === 0
+      ? ""
+      : `; ${were(targeted)} reviewed only through a targeted queue (denied or nominated), which picks rows for what was already answered about them, so nothing is fitted or graded on ${them(targeted)}: review a uniform sample (ratchet review with no queue flag), which still draws ${them(targeted)}`;
+  const cases =
+    picked === 0
+      ? ""
+      : `; ${were(picked)} replayed from cases whose selection is targeted or unknown, so no fit or grade reads ${them(picked)}. In map.json declare selection.kind as "census" for a complete population or "random" for a uniform draw only if that describes the export`;
+  return `${short}${chosen}${queued}${cases}${olderNote(older)}`;
 }
 
 /** Why labels under an older configuration were not read, when there were any. */
@@ -571,6 +811,23 @@ export function describeDonor(d: ProfileProvenance): string {
   return `${plural(d.rows, "row")} of ${named("gate", d.gates)} in ${named("ledger", d.ledgers)}, ${day(d.firstAt)} to ${day(d.lastAt)}`;
 }
 
+/** A failure or an unfinished test is separate news from the grade a gate already earned. */
+export function describeBacktest(b: Backtest): string {
+  const n = b.plan.sampleSize;
+  switch (b.status) {
+    case "collecting":
+      return `historical backtest collecting: ${b.acts} of ${n} planned acts`;
+    case "awaiting-labels":
+      return `historical backtest awaiting labels: ${b.unlabelled} of ${n} planned acts${b.awaitingAdjudication ? `, ${b.awaitingAdjudication} awaiting adjudication` : ""}${b.untrusted ? `, ${b.untrusted} with only labels the plan does not read` : ""}`;
+    case "re-read":
+      return `historical backtest refused: holdout re-read, ${plural(b.priorConfigurations, "earlier configuration")} of this gate already saw these cases`;
+    case "failed":
+      return `historical backtest failed ${asOf(b.at)}: ${b.errors} wrong of ${n} planned acts from ${plural(b.groups, "group")} (${b.plan.maxErrors} allowed, labels: ${describeSources(b.sources)}), exact ${pct(b.plan.confidence, 0)} lower bound ${pct(b.lowerBound, 2)} < promised ${pct(b.plan.target)}`;
+    case "passed":
+      return `historical backtest passed. ${describeGrade({ kind: "backtested", ...b })}`;
+  }
+}
+
 /**
  * One sentence for a grade, by the human-factors rules: it opens with the grade's word, so no
  * number is read before its kind, then says "as of" its evidence's date; measured gives its
@@ -586,9 +843,12 @@ export function describeGrade(g: EvidenceGrade): string {
   switch (g.kind) {
     case "measured":
       return `measured ${asOf(g.at)}: exact ${pct(g.plan.confidence, 0)} lower bound ${pct(g.lowerBound, 2)} >= promised ${pct(g.plan.target)} on a planned sample of ${plural(g.sampleSize, "act")}, ${g.errors} wrong (labels: ${describeSources(g.sources)})`;
+    case "backtested":
+      return `backtested ${asOf(g.at)}: agreed with the recorded answers on ${g.sampleSize - g.errors} of ${plural(g.sampleSize, "planned historical act")} from ${plural(g.groups, "group")} (labels: ${describeSources(g.sources)}); exact ${pct(g.plan.confidence, 0)} lower bound ${pct(g.lowerBound, 2)} >= promised ${pct(g.plan.target)}, assuming independent groups and correct labels; historical evidence, shadow only`;
     case "estimated": {
       const width = (100 * (g.upper - g.lower)).toFixed(1);
-      return `estimated ${asOf(g.at)}: ${pct(g.accuracy)} right on ${plural(g.n, "labelled unselected row")} (labels: ${describeSources(g.sources)}), ${pct(g.confidence, 0)} interval ${pct(g.lower)} to ${pct(g.upper)}, ${width} points wide, not a planned sample${olderNote(g.older ?? 0)}`;
+      const history = g.history === undefined ? "" : `, ${g.history} from replayed history`;
+      return `estimated ${asOf(g.at)}: ${pct(g.accuracy)} right on ${plural(g.n, "labelled unselected row")}${history} (labels: ${describeSources(g.sources)}), ${pct(g.confidence, 0)} interval ${pct(g.lower)} to ${pct(g.upper)}, ${width} points wide, not a planned sample${olderNote(g.older ?? 0)}`;
     }
     case "borrowed": {
       const v = g.via;

@@ -39,6 +39,144 @@ export {
   stepDetector,
   worstOutgoingQuality,
 } from "./anytime.ts";
+// Cases: onboarding from decisions already made (docs/design/cases.md)
+export {
+  ANSWER_ROUTES,
+  type AnswerClass,
+  type AnswerRoute,
+  answerClass,
+  byDecisionTime,
+  CASE_SCHEMA,
+  type Case,
+  type CaseAnswer,
+  CaseError,
+  type CaseEvent,
+  type CaseInput,
+  type CaseObservation,
+  type CaseSelection,
+  type CaseSnapshot,
+  type CaseSplit,
+  type CaseValue,
+  caseIdentity,
+  caseKey,
+  type Exposure,
+  foldCases,
+  labelOrder,
+  ledgerSource,
+  parseCaseEvent,
+  parseCases,
+  SELECTION_KINDS,
+  type SelectionKind,
+  serializeCase,
+} from "./cases/case.ts";
+export {
+  COLUMN_TYPES,
+  type ColumnType,
+  type DigestEntry,
+  type EntrySpec,
+  type FieldEntry,
+  type FloorSpec,
+  type FloorWhen,
+  GATE_SCHEMA,
+  type GateFile,
+  type GateFilePlan,
+  type GateFilePolicy,
+  MAP_SCHEMA,
+  type MapAnswer,
+  type MapColumn,
+  type MapFile,
+  type MapObservation,
+  PLACEHOLDER,
+  type Selector,
+  type UntrustedEntry,
+} from "./cases/files.ts";
+export {
+  type CompiledGate,
+  type CompileOptions,
+  compileGateFile,
+  GateFileError,
+  hashGateFile,
+  parseGateFile,
+} from "./cases/gatefile.ts";
+export {
+  type GateApproval,
+  type GateLock,
+  gateFromLock,
+  LOCK_SCHEMA,
+  parseLock,
+  serializeLock,
+} from "./cases/lock.ts";
+export {
+  applyMap,
+  type MapOptions,
+  type MapResult,
+  type MapSummary,
+  parseMapFile,
+  type RowProblem,
+} from "./cases/map.ts";
+export {
+  type ColumnProfile,
+  type ColumnRole,
+  type ExportProfile,
+  type Proposals,
+  profileExport,
+  proposeRoles,
+  type RoleProposal,
+} from "./cases/profile.ts";
+export {
+  type ExportFormat,
+  type ExportRow,
+  type ExportTable,
+  exportFormat,
+  readExport,
+} from "./cases/read.ts";
+export {
+  type RefereeOptions,
+  type RefereeReadout,
+  type RefereeResult,
+  refereeCases,
+  refereeNominations,
+  refereeReadout,
+} from "./cases/referee.ts";
+export {
+  type CaseStage,
+  DEFAULT_DAILY_BUDGET_USD,
+  previewCases,
+  type ShadowOptions,
+  type ShadowResult,
+  type StageCounts,
+  shadowCases,
+} from "./cases/run.ts";
+export {
+  CASE_JSON_SCHEMA,
+  GATE_JSON_SCHEMA,
+  type JsonSchema,
+  jsonSchema,
+  MAP_JSON_SCHEMA,
+  type SchemaName,
+} from "./cases/schema.ts";
+export {
+  CLAUDE_CODE_PERSON,
+  CLAUDE_CODE_TASK,
+  type ClaudeCodeOptions,
+  type ClaudeCodeResult,
+  type ClaudeCodeSummary,
+  DIALOGUE_TOOLS,
+  readClaudeCode,
+} from "./cases/sources/claude-code.ts";
+export {
+  assignSplits,
+  type SplitOptions,
+  type SplitResult,
+  type SplitSummary,
+} from "./cases/split.ts";
+export {
+  type EntryFinding,
+  type FloorFinding,
+  type GateValidation,
+  placeholders,
+  validateGate,
+} from "./cases/validate.ts";
 // Compounding
 export {
   agreement,
@@ -306,6 +444,7 @@ export {
   scoredFromLedger,
   scoredWithTruth,
   shadowAgreement,
+  targetedOnly,
   wilsonInterval,
   wilsonLower,
 } from "./ledger/calibration.ts";
@@ -329,10 +468,12 @@ export {
 } from "./ledger/dependence.ts";
 export {
   atLeast,
+  type Backtest,
   type BorrowedVia,
   type Configuration,
   configurationOf,
   currentConfiguration,
+  describeBacktest,
   describeGrade,
   describeStray,
   type EvidenceGrade,
@@ -340,6 +481,7 @@ export {
   GRADE_KINDS,
   type GradeKind,
   type GradeOptions,
+  type GradeReading,
   gradeOf,
   gradeWord,
   type MeasuredGrade,
@@ -382,10 +524,12 @@ export {
   type CostEstimate,
   type DecisionRecord,
   decisionRows,
+  type FirstAppendStamp,
   hashQuestion,
   hashState,
   inheritOutcome,
   isMemberOf,
+  isTargetedLabel,
   isValidCost,
   JsonlLedger,
   type Ledger,
@@ -398,8 +542,29 @@ export {
   newRequestId,
   type Outcome,
   parseJsonlLedger,
+  REVIEW_QUEUES,
+  type ReviewQueue,
   scanJsonlLedger,
+  TARGETED_QUEUES,
 } from "./ledger/ledger.ts";
+export {
+  CASE_TAG_PREFIX,
+  caseTag,
+  caseTagOf,
+  DEV_TAG,
+  GROUP_TAG_PREFIX,
+  groupTag,
+  HISTORY_TAG,
+  HOLDOUT_TAG,
+  isHistory,
+  isHoldout,
+  isSecondOpinion,
+  isSelectedCase,
+  SECOND_OPINION_TAG_PREFIX,
+  SELECTION_TARGETED_TAG,
+  SELECTION_UNKNOWN_TAG,
+  secondOpinionTag,
+} from "./ledger/origin.ts";
 export {
   borrowedBar,
   buildProfile,
@@ -438,6 +603,7 @@ export {
   trustOf,
   trustRegistry,
 } from "./ledger/sources.ts";
+export { leadMatches, truthFits } from "./ledger/truth.ts";
 // Math worth exporting
 export { effectiveN, majorityAccuracy, thresholdFromCosts } from "./math.ts";
 export {

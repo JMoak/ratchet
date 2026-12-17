@@ -17,6 +17,7 @@
 <p align="center">
   <a href="#put-it-to-work">Install</a> ·
   <a href="#one-gate-no-api-key">First gate</a> ·
+  <a href="#start-from-decisions-you-already-made">Your history</a> ·
   <a href="#the-proving-ground">Arcade</a> ·
   <a href="#inspect-the-evidence">Evidence</a> ·
   <a href="docs/architecture.md">Blueprints</a>
@@ -81,6 +82,23 @@ console.log(result.mode, result.ruling.action, result.action);
 The policy recommends `act`; the gate stays in shadow and returns `review` as the application action. It executes no shell command. The rule above is a fixture, not a shell-security policy. A real gate needs task-specific hard floors, measured evidence, and an application that honors the result.
 
 For a hosted model, use an [oracle adapter](docs/architecture.md) such as `jevViaOpenRouter()` with your own provider key. The [tool-gate demo](examples/tool-gate.ts) adds floors, labels, fitting, enforcement, and audits. It uses a simulated oracle unless `TYPESAFE_API_KEY` is set.
+
+## Start from decisions you already made
+
+Most teams already hold the evidence a gate needs: an export of past decisions, each with what was known at the time and what a person decided. Ratchet reads it, with no application code until the gate has earned enforcement.
+
+```sh
+ratchet init     decisions.csv --dir refunds   # draft a map and a gate file; never guesses what only you know
+ratchet ingest   decisions.csv --dir refunds   # rows become cases; the most recent groups are sealed
+ratchet validate --dir refunds                 # the gate file checked against the cases, no model asked
+ratchet shadow   --dir refunds --live          # replay history in shadow, under a spend cap
+ratchet freeze   --dir refunds                 # a person approves, at a terminal
+ratchet status   --dir refunds                 # where it stands, and what to do next
+```
+
+History fits the bar and tests it once, on a holdout sealed before any gate existed. It never promotes a gate. Decisions made after the freeze do: each later export fills the planned sample, from work people were doing anyway. A coding agent can do the legwork (`ratchet guide` prints its instructions) and cannot make the declarations, the approval or the blind labels that are a person's.
+
+`bun run cases` runs the whole path on a synthetic refund desk with a simulated judge and no key. [Onboarding guide →](docs/onboarding.md)
 
 ## The teeth that hold
 
@@ -163,6 +181,7 @@ The [first live shadow pilot](docs/pilot-results.md) used 54 authored scenarios 
 | [Live findings](docs/live-findings.md) | What the model did across the recorded calibration and composition experiments. |
 | [Pilot results](docs/pilot-results.md) | Frozen recommendations, case counts, failures, and limits. |
 | [Live recipes](docs/live-recipes.md) | Which application patterns were actually measured. |
+| [Onboarding](docs/onboarding.md) | From an export of past decisions to a gate that may act: cases, gate files, the sealed holdout, the freeze. |
 | [Ledger CLI](docs/cli.md) | Report, check, replay, review, trace, and calibration profiles. |
 | [Architecture](docs/architecture.md) | The public API, execution paths, and source ownership. |
 
@@ -174,6 +193,7 @@ From the source checkout:
 bun run check       # types, lint, tests
 bun run sim         # seeded simulation tables
 bun run demo        # full gate lifecycle; simulated unless a live key is set
+bun run cases       # onboarding from an export, end to end; simulated judge, no key
 bun run pilot       # offline shadow pilot and acceptance experiment
 bun run pack:check  # inspect the distributable; does not publish
 ```

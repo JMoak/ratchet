@@ -17,10 +17,9 @@
  */
 import { exactLowerBound } from "../acceptance.ts";
 import { clamp, logit, mean } from "../math.ts";
-import { isUnselected, type ScoreOptions } from "./calibration.ts";
+import { isUnselected, type ScoreOptions, scores } from "./calibration.ts";
 import type { FittedFrom } from "./evidence.ts";
 import type { DecisionRecord } from "./ledger.ts";
-import { admits } from "./sources.ts";
 
 /** One member of a panel: its key across rows, and who it is. */
 export interface PanelMember {
@@ -112,8 +111,7 @@ export function panelFromLedger(
     if (typeof truth !== "boolean" || !r.members || r.failedOpen || r.verdict.kind !== "judge") {
       continue;
     }
-    const unselected = isUnselected(r, opts);
-    if (!admits(opts, r.outcome?.source) || (opts.unselectedOnly && !unselected)) continue;
+    if (!scores(r, opts)) continue;
     const answers = new Map<string, number>();
     for (const m of r.members) {
       if (m.failedOpen || m.verdict.kind !== "judge" || answers.has(m.key)) continue;
@@ -128,7 +126,7 @@ export function panelFromLedger(
       }
     }
     if (answers.size === 0) continue;
-    if (!unselected) selected = true;
+    if (!isUnselected(r, opts)) selected = true;
     read.push({ truth, answers });
   }
   const keys = opts.keys ?? [...who.keys()].sort();

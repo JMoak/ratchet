@@ -419,6 +419,10 @@ function profileSources(sources: readonly FitClass[] | undefined): readonly FitC
   for (const c of sources as readonly unknown[]) {
     if (!isTrustClass(c)) throw new Error(`unknown trust class "${String(c)}"`);
     if (c === "consequence") throw new Error("consequence labels never fit a bar");
+    // The type forbids it; a caller driven by JSON is not typed (as in `gradeOf`).
+    if (c === "unregistered") {
+      throw new Error("unregistered labels never fit a bar: register their source in labelTrust");
+    }
   }
   return sources;
 }

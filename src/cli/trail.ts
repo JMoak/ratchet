@@ -1,16 +1,27 @@
-import { describeGrade, type EvidenceGrade, REPORT_DEFAULTS } from "../ledger/evidence.ts";
+import { rowsForPlan } from "../ledger/bars.ts";
+import {
+  describeBacktest,
+  describeGrade,
+  type GradeReading,
+  REPORT_DEFAULTS,
+} from "../ledger/evidence.ts";
 import type { DecisionRecord, Mode } from "../ledger/ledger.ts";
+import { isHoldout } from "../ledger/origin.ts";
 import type { CalibrationProfile } from "../ledger/profile.ts";
 import { type TrustClass, trustRegistry } from "../ledger/sources.ts";
 import type { Action, QuestionKind, Verdict } from "../types.ts";
-import { CliError, ledgerPath, numberFlag, parseArgs, trustFlag } from "./args.ts";
+import { CliError, numberFlag, parseArgs, trustFlag } from "./args.ts";
 import {
   byTime,
   type CommandResult,
   dec,
+  describePlan,
+  EVIDENCE_FLAGS,
+  type EvidenceInput,
+  evidenceInput,
   findGate,
   gateIdOf,
-  gradeGroup,
+  groupEvidence,
   groupGates,
   isCombined,
   isFixed,
@@ -24,13 +35,16 @@ import {
 } from "./common.ts";
 import { type OfferedProfile, offered, offeredLine, readProfiles } from "./profile.ts";
 
-export const TRAIL_USAGE = `Usage: ratchet trail <ledger> [--gate <id>] [--request <id>] [--last <n>] [--target 0.98] [--min-estimated 30] [--trust <prefix>=<class> ...] [--profile <file> ...] [--min-support 30] [--json]
+export const TRAIL_USAGE = `Usage: ratchet trail [<ledger>] [--dir <dir>] [--lock <file>] [--gate <id>] [--request <id>] [--last <n>] [--target 0.98] [--min-estimated 30] [--trust <prefix>=<class> ...] [--profile <file> ...] [--min-support 30] [--json]
 
 How was each decision reached? One section per request, oldest first: the question, the
 strategy, every member answer it bought (an ensemble's votes, a cascade's tiers, a
 sequential run's samples, a battery's rows), the pooled verdict, the ruling and the floor
 that bounded it, what the application did, and the label when one has arrived.
 
+  --dir <dir>        Read ledger.jsonl and, when present, gate.lock.json.
+  --ledger <file>    Override the directory's ledger instead of giving <ledger>.
+  --lock <file>      Use the locked gate, promise, plan, label sources and model pin.
   --gate <id>        Only this gate. Default: every gate, interleaved by time.
   --request <id>     One request, by request id or decision id (a prefix of at least 6
                      characters will do). Overrides --last.
@@ -39,7 +53,7 @@ that bounded it, what the application did, and the label when one has arrived.
                      report". Default 0.98.
   --min-estimated <n>  Labelled unselected rows an estimated grade needs. Default 30.
   --trust <p>=<c>    Read labels whose source starts <p> as trust class <c>, as in
-                     "ratchet report". Repeatable.
+                     "ratchet report". Repeatable. Only without a lock.
   --profile <file>   A calibration profile a bar may be graded borrowed from until the
                      rows under it grade estimated, as in "ratchet report". Repeatable.
   --min-support <n>  Labelled rows an act bar needs at or above it, as in "ratchet
@@ -140,11 +154,9 @@ export interface InferredBar {
 }
 
 /** An inferred bar with the grade of the gate's rows recorded under its policy. */
-export interface GradedBar extends InferredBar {
-  readonly grade: EvidenceGrade;
-}
+export interface GradedBar extends InferredBar, GradeReading {}
 
-export interface Trail {
+export interface Trail extends Pick<EvidenceInput, "plan" | "model"> {
   readonly ledger: string;
   /** Decisions in the ledger (battery members not counted) before any filter. */
   readonly total: number;
@@ -160,7 +172,7 @@ export interface Trail {
   readonly entries: readonly TrailEntry[];
 }
 
-export interface TrailOptions {
+export interface TrailOptions extends Omit<EvidenceInput, "path" | "gate" | "target"> {
   readonly gate?: string;
   readonly request?: string;
   readonly last?: number;
@@ -396,7 +408,7 @@ export function selectTrail(
   } else if (opts.last !== undefined && entries.length > opts.last) {
     entries = entries.slice(entries.length - opts.last);
   }
-  const target = opts.target ?? REPORT_DEFAULTS.target;
+  const target = opts.plan?.target ?? opts.target ?? REPORT_DEFAULTS.target;
   const minEstimated = opts.minEstimated ?? REPORT_DEFAULTS.minEstimated;
   const trust = trustRegistry(opts.labelTrust);
   const profiles = opts.profiles;
@@ -404,17 +416,42 @@ export function selectTrail(
   const gates = groupGates(scoped).filter((g) => g.memberOf === undefined);
   // Each bar is graded on its own policy's rows, so a changed bar does not inherit the old
   // one's evidence: its planned sample, like its bar, starts with its policy.
-  const bars = inferBars(all).map((b) => {
+  const inferred = inferBars(opts.configuration ? buildTrail(rowsForPlan(scoped, opts)) : all);
+  // A wholly floored or failed-open holdout has no inferred bar. It still owes a readout,
+  // even when the request filter hides all of its entries.
+  for (const g of gates) {
+    if (!opts.configuration && !g.rows.some(isHoldout)) continue;
+    const policyHash = opts.configuration?.policyHash ?? g.rows.at(-1)?.policyHash;
+    if (!inferred.some((b) => b.gate === g.key && b.policyHash === policyHash)) {
+      inferred.push({
+        gate: g.key,
+        ...(policyHash !== undefined ? { policyHash } : {}),
+        rows: 0,
+        consistent: true,
+      });
+    }
+  }
+  const bars = inferred.map((b) => {
     const rows = gates.find((g) => g.key === b.gate)?.rows ?? [];
+    const current =
+      opts.configuration !== undefined ||
+      (rows.some(isHoldout) && rows.at(-1)?.policyHash === b.policyHash);
     const group = {
       key: b.gate,
       gateId: b.gate,
-      rows: rows.filter((r) => r.policyHash === b.policyHash),
+      rows: current ? rows : rows.filter((r) => r.policyHash === b.policyHash),
     };
-    const lend = profiles !== undefined ? { profiles } : {};
+    const { grade, backtest } = groupEvidence(group, trust, {
+      ...opts,
+      target,
+      minEstimated,
+      minSupport,
+      gateHistory: rows,
+    });
     return {
       ...b,
-      grade: gradeGroup(group, trust, { target, minEstimated, minSupport, ...lend }),
+      grade,
+      ...(backtest !== undefined ? { backtest } : {}),
     };
   });
   return {
@@ -422,6 +459,8 @@ export function selectTrail(
     total: all.length,
     ...(opts.gate !== undefined ? { gate: opts.gate } : {}),
     target,
+    ...(opts.plan !== undefined ? { plan: opts.plan } : {}),
+    ...(opts.model !== undefined ? { model: opts.model } : {}),
     minEstimated,
     ...(opts.labelTrust !== undefined ? { labelTrust: opts.labelTrust } : {}),
     ...(profiles !== undefined ? { profiles: offered(profiles), minSupport } : {}),
@@ -580,6 +619,7 @@ export function renderTrail(t: Trail): string {
     out.push(
       "",
       `Grades are read against a ${pct(t.target)} promise; estimated needs ${t.minEstimated} labelled unselected rows${read}.`,
+      ...(t.plan ? [`${describePlan(t.plan, t.model)}.`] : []),
       ...(t.profiles !== undefined
         ? [
             `${offeredLine(t.profiles)} A gate borrows until the rows under its bar grade estimated.`,
@@ -587,7 +627,11 @@ export function renderTrail(t: Trail): string {
         : []),
       "",
     );
-    for (const b of bars) out.push(`- ${describeBar(b)}`);
+    for (const b of bars) {
+      out.push(`- ${describeBar(b)}`);
+      if (b.backtest && b.grade.kind !== "backtested")
+        out.push(`  - ${describeBacktest(b.backtest)}`);
+    }
   }
   out.push("");
   for (const e of t.entries) out.push(...renderEntry(e));
@@ -599,28 +643,33 @@ export function trail(argv: readonly string[]): Promise<CommandResult> {
     const p = parseArgs(
       argv,
       {
-        values: ["gate", "request", "last", "target", "min-estimated", "min-support"],
+        values: [
+          ...EVIDENCE_FLAGS,
+          "gate",
+          "request",
+          "last",
+          "target",
+          "min-estimated",
+          "min-support",
+        ],
         booleans: ["json", "help"],
         lists: ["trust", "profile"],
       },
       "trail",
     );
     if (p.booleans.has("help")) return { exitCode: 0, output: TRAIL_USAGE };
-    const path = ledgerPath(p, "trail");
-    const gate = p.values.get("gate");
+    const { path, ...input } = await evidenceInput(p, "trail");
     const request = p.values.get("request");
     const last = numberFlag(p, "last", { min: 1, integer: true }, "trail") ?? 10;
-    const target = numberFlag(p, "target", { min: 0, max: 1, above: true }, "trail");
     const minEstimated = numberFlag(p, "min-estimated", { min: 1, integer: true }, "trail");
     const labelTrust = trustFlag(p, "trail");
     const minSupport = numberFlag(p, "min-support", { min: 1, integer: true }, "trail");
     const profiles = await readProfiles(p, "trail");
     const rows = await loadLedger(path, "trail");
     const t = selectTrail(path, rows, {
-      ...(gate !== undefined ? { gate } : {}),
+      ...input,
       ...(request !== undefined ? { request } : {}),
       last,
-      ...(target !== undefined ? { target } : {}),
       ...(minEstimated !== undefined ? { minEstimated } : {}),
       ...(labelTrust !== undefined ? { labelTrust } : {}),
       ...(profiles !== undefined ? { profiles } : {}),

@@ -1,7 +1,13 @@
 import type { CorrelationMatrix } from "../compound/aggregate.ts";
 import { clamp, mean } from "../math.ts";
 import type { Verdict } from "../types.ts";
-import { type DecisionRecord, settledWithoutAnswer } from "./ledger.ts";
+import {
+  type DecisionRecord,
+  isTargetedLabel,
+  labelHistory,
+  settledWithoutAnswer,
+} from "./ledger.ts";
+import { isHistory, isHoldout, isSelectedCase } from "./origin.ts";
 import { admits, type FitClass, type TrustFilter } from "./sources.ts";
 
 /** One scored answer: how confident the oracle was, and whether it was right. */
@@ -279,14 +285,18 @@ export function wilsonInterval(
 
 /** Which labelled rows a scorer reads: by the trust of the label's source, and by selection. */
 export type ScoreOptions = TrustFilter & {
-  /** Only rows the oracle's confidence did not select: shadow rows and blind audits. */
+  /**
+   * Only unselected rows (`isUnselected`): shadow rows and blind audits that nothing chose for
+   * what they hold.
+   */
   readonly unselectedOnly?: boolean;
 };
 
 /**
  * Score actual labelled answers; code-only placeholders cannot calibrate an oracle. Only labels
  * whose source passes the trust filter are read: by default blind, census and unsourced ones,
- * the labels a bar may be fitted on.
+ * the labels a bar may be fitted on. A row labelled only through a targeted review queue is not
+ * read at all (`targetedOnly`), with or without `unselectedOnly`.
  */
 export function scoredFromLedger(
   records: readonly DecisionRecord[],
@@ -294,8 +304,7 @@ export function scoredFromLedger(
 ): Scored[] {
   return records.flatMap((r) => {
     if (!r.outcome || r.failedOpen || settledWithoutAnswer(r)) return [];
-    if (!admits(opts, r.outcome.source)) return [];
-    if (opts.unselectedOnly && !unselectedRow(r)) return [];
+    if (!scores(r, opts)) return [];
     return [{ confidence: r.confidence, correct: r.outcome.correct }];
   });
 }
@@ -320,19 +329,72 @@ export function chainAttempt(r: DecisionRecord): number | undefined {
  */
 const chainRetry = (r: DecisionRecord): boolean => (chainAttempt(r) ?? 1) >= 2;
 
-const unselectedRow = (r: DecisionRecord): boolean =>
-  (r.mode === "shadow" || r.tags.includes("audit")) && !chainRetry(r);
+/**
+ * True for a labelled row whose labels, among those the trust filter admits, all came through a
+ * targeted review queue (`TARGETED_QUEUES`: every denial, a referee's nominations). Such a row
+ * was labelled because of what had already been answered about it, so it is not a sample of the
+ * gate's decisions: selection on the outcome (Berkson's paradox), which moves accuracy and
+ * calibration in either direction. One admitted label from any other route (a census answer, a
+ * uniform review, an audit, a label with no queue recorded) puts the row back in the population
+ * that route sampled, and the targeted review then only corrects its label: every reader still
+ * reads the latest one. The whole history is read (`labelHistory`), whichever label a rule
+ * settled on. False for an unlabelled row, and for every row of a ledger written before queues
+ * were recorded.
+ */
+export function targetedOnly(r: DecisionRecord, filter: TrustFilter = {}): boolean {
+  const latest = r.outcome;
+  if (latest === undefined) return false;
+  // The common case, and every older ledger: the latest label is admitted and not targeted.
+  let admitted = admits(filter, latest.source);
+  if (admitted && !isTargetedLabel(latest)) return false;
+  for (const o of labelHistory(r)) {
+    if (!admits(filter, o.source)) continue;
+    if (!isTargetedLabel(o)) return false;
+    admitted = true;
+  }
+  return admitted;
+}
 
 /**
- * Historical fit-source classification: shadow rows and blind audits, whose label (if any)
- * comes from a source the trust filter admits (by default blind, census and unsourced). Audits
- * are random only within the acted population; they cannot validate a lower bar. Shadow
- * labels must also be collected representatively. This predicate alone does not establish that.
- * A chain's retries (`chain:attempt:<n>` with n of 2 or more) are never unselected: only a
- * held-back earlier attempt sent their state back to the verifier.
+ * Neither a hand-picked export nor an undescribed one is a sample of the gate's decisions.
+ * The historical holdout is reserved for the one planned backtest. Reading it in a fit or
+ * estimate would let its answers shape the very candidate it is meant to test.
+ */
+const availableForFit = (r: DecisionRecord): boolean =>
+  !isSelectedCase(r) && !(isHistory(r) && isHoldout(r));
+
+const admittedForFit = (r: DecisionRecord, filter: TrustFilter): boolean =>
+  availableForFit(r) && admits(filter, r.outcome?.source) && !targetedOnly(r, filter);
+
+/**
+ * The one predicate for "unselected": the rows a bar may be fitted on and an estimate read from
+ * (invariant 5). Every scorer's `unselectedOnly`, the grade, profiles, panels and `ratchet
+ * check` decide it here and nowhere else. A row is unselected when all of these hold:
+ * - it is a shadow row or a blind audit. Audits are random only within the acted population;
+ *   they cannot validate a lower bar;
+ * - it is not a chain's retry (`chain:attempt:<n>` with n of 2 or more): only a held-back
+ *   earlier attempt sent its state back to the verifier;
+ * - it was not replayed from a case whose selection was targeted or is unknown
+ *   (`isSelectedCase`) or reserved for the historical backtest;
+ * - its label, if any, comes from a source the trust filter admits (by default blind, census and
+ *   unsourced);
+ * - its admitted labels did not all come through a targeted review queue (`targetedOnly`).
+ * Shadow labels must also be collected representatively. This predicate alone does not establish
+ * that: it refuses the routes it can read, and a label with no route recorded reads as untargeted.
  */
 export const isUnselected = (r: DecisionRecord, filter: TrustFilter = {}): boolean =>
-  unselectedRow(r) && admits(filter, r.outcome?.source);
+  (r.mode === "shadow" || r.tags.includes("audit")) && !chainRetry(r) && admittedForFit(r, filter);
+
+/**
+ * Whether a scorer reads a labelled row: its latest label passes the trust filter, its admitted
+ * labels did not all come through a targeted queue, and with `unselectedOnly` it is unselected.
+ * A selected case or targeted-only row is left out of the "all" fallback as well: that
+ * fallback admits rows the oracle's confidence chose and is marked for it, while a row chosen
+ * for what was answered about it is biased in a direction nobody can name, and a set of them
+ * alone would otherwise fit a bar under that mark.
+ */
+export const scores = (r: DecisionRecord, opts: ScoreOptions): boolean =>
+  opts.unselectedOnly ? isUnselected(r, opts) : admittedForFit(r, opts);
 
 /**
  * Label-free accuracy estimate: for a calibrated oracle, the mean stated confidence is the
@@ -353,8 +415,8 @@ export function expectedAccuracy(records: readonly DecisionRecord[]): number | u
  * acting never makes: a verifier sure of its rejections and loose with its passes fitted 0.9
  * for 95% there and delivered 80% precision acting at it. Each row's side is read from its own
  * `go`; a row that cannot tell (an exact 0.5) takes `goIsYes`, default the gate's majority.
- * Rows a floor or bypass settled, failed-open rows and labels the trust filter refuses are
- * skipped, as in every fit.
+ * Rows a floor or bypass settled, failed-open rows, labels the trust filter refuses and rows
+ * labelled only through a targeted review queue are skipped, as in every fit.
  */
 export function scoredForAct(
   records: readonly DecisionRecord[],
@@ -363,8 +425,7 @@ export function scoredForAct(
   const fallback = opts.goIsYes ?? inferGoIsYes(records).goIsYes;
   return records.flatMap((r) => {
     if (!r.outcome || r.failedOpen || settledWithoutAnswer(r)) return [];
-    if (!admits(opts, r.outcome.source)) return [];
-    if (opts.unselectedOnly && !unselectedRow(r)) return [];
+    if (!scores(r, opts)) return [];
     const v = r.verdict;
     const goIsYes = recordedGoIsYes(r) ?? fallback;
     const right = actWasRight(r, goIsYes);
@@ -375,11 +436,14 @@ export function scoredForAct(
 }
 
 /** Score labelled judge rows by the yes-probability against the boolean truth. */
-export function scoredForYes(records: readonly DecisionRecord[]): Scored[] {
+export function scoredForYes(
+  records: readonly DecisionRecord[],
+  opts: ScoreOptions = {},
+): Scored[] {
   return records.flatMap((r) => {
     if (!r.outcome || r.failedOpen || settledWithoutAnswer(r) || r.verdict.kind !== "judge")
       return [];
-    if (typeof r.outcome.truth !== "boolean") return [];
+    if (typeof r.outcome.truth !== "boolean" || !scores(r, opts)) return [];
     return [{ confidence: r.verdict.pYes, correct: r.outcome.truth }];
   });
 }
@@ -387,8 +451,8 @@ export function scoredForYes(records: readonly DecisionRecord[]): Scored[] {
 /**
  * Score labelled judge rows with their boolean truth and the oracle's leading answer, for
  * recall-mode fitting. Rows without a boolean truth, failed-open rows and non-judge rows are
- * skipped, as are code-only placeholders and labels the trust filter does not admit;
- * `correct` is the label as recorded.
+ * skipped, as are code-only placeholders, labels the trust filter does not admit and rows
+ * labelled only through a targeted review queue; `correct` is the label as recorded.
  */
 export function scoredWithTruth(
   records: readonly DecisionRecord[],
@@ -397,8 +461,7 @@ export function scoredWithTruth(
   return records.flatMap((r) => {
     if (!r.outcome || r.failedOpen || settledWithoutAnswer(r) || r.verdict.kind !== "judge")
       return [];
-    if (typeof r.outcome.truth !== "boolean" || !admits(opts, r.outcome.source)) return [];
-    if (opts.unselectedOnly && !unselectedRow(r)) return [];
+    if (typeof r.outcome.truth !== "boolean" || !scores(r, opts)) return [];
     return [
       {
         confidence: r.confidence,
@@ -432,6 +495,7 @@ export function inferGoIsYes(rows: readonly DecisionRecord[]): {
   let yes = 0;
   let no = 0;
   for (const r of rows) {
+    if (!availableForFit(r)) continue;
     const g = recordedGoIsYes(r);
     if (g === true) yes++;
     else if (g === false) no++;
@@ -560,7 +624,7 @@ function batteryAnswers(
     if (r.combined === true || !batteries.has(key(r)) || r.failedOpen) continue;
     const truth = r.outcome?.truth;
     if (typeof truth !== "boolean" || r.verdict.kind !== "judge") continue;
-    if (!admits(opts, r.outcome?.source) || (opts.unselectedOnly && !unselectedRow(r))) continue;
+    if (!scores(r, opts)) continue;
     let correct = byRequest.get(key(r));
     if (!correct) {
       correct = new Map();
@@ -595,7 +659,7 @@ export function memberCorrelation(
   for (const r of rows) {
     const truth = r.outcome?.truth;
     if (truth === undefined || !r.members || r.failedOpen) continue;
-    if (!admits(opts, r.outcome?.source) || (opts.unselectedOnly && !unselectedRow(r))) continue;
+    if (!scores(r, opts)) continue;
     const correct = new Map<string, boolean>();
     for (const m of r.members) {
       if (m.failedOpen || m.verdict.kind !== r.verdict.kind || correct.has(m.key)) continue;
@@ -727,6 +791,7 @@ export function disagreement(
 ): Disagreement | undefined {
   const seen = new Map<string, { n: number; model: string }>();
   for (const r of rows) {
+    if (!availableForFit(r)) continue;
     for (const m of r.members ?? []) {
       if (m.failedOpen || m.model === undefined) continue;
       const s = seen.get(m.key);
@@ -756,7 +821,7 @@ export function disagreement(
   let differ = 0;
   let at = "";
   for (const r of rows) {
-    if (r.failedOpen) continue;
+    if (r.failedOpen || !availableForFit(r)) continue;
     const ma = r.members?.find((m) => m.key === ka && !m.failedOpen);
     const mb = r.members?.find((m) => m.key === kb && !m.failedOpen);
     if (!ma || !mb) continue;

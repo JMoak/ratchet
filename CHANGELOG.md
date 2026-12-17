@@ -7,6 +7,107 @@ policy, strategy, state builder or model pin) is called out so you know when to 
 
 ## Unreleased
 
+### Added: onboarding from decisions already made
+
+A path from an export of past decisions to a gate that may act, with no application code until
+the gate has earned enforcement. Guide: `docs/onboarding.md`; design: `docs/design/cases.md`;
+`bun run cases` runs it end to end on a synthetic desk with a simulated judge.
+
+- **Cases, map files and gate files.** `ratchet.case/1` is one decision as it was faced: the
+  evidence at decision time, the answer a person gave and how it was obtained, and what happened
+  later, kept apart. `ratchet.map/1` says how an export's columns become cases. `ratchet.gate/1`
+  describes a gate as data in closed vocabularies (one question, state entries as fields,
+  digests and untrusted spans, floors as closed predicates, policy, promise, plan), so a model
+  can draft one and cannot carry code, a bypass or a claim about its own evidence. What an
+  answer is worth is derived in code from its route and exposure and written under a registered
+  `case:` source; a file cannot name its own trust class.
+- **Commands.** `ratchet init` (profile an export in code and scaffold both files; it never
+  guesses which cases the file holds, whether people saw a suggestion, who is a person, the
+  question, or what an answer value means unless it plainly reads as yes or no), `ingest` (strict, idempotent, seals the most recent
+  groups as a holdout in a file of its own; a later case from a sealed group stays sealed unless
+  it was decided after the freeze), `validate` (floor support, leak checks and rendered
+  states, computed from the cases), `shadow` (replay in shadow under a spend cap; a dry run
+  without `--live`; resumable at both the ask and the label), `freeze` (a person's approval at a
+  terminal; writes `ratchet.lock/1`), `status` (where a decision stands and the next step, with
+  who may take it), `referee`, `schema` and `guide`. `gateFromLock` hands a qualified gate to the
+  application that enforces it.
+- **A freeze proposes its bar for the test it is about to face.** A bar that only keeps the
+  promise on average is the wrong one to freeze at: the planned test allows no wrong act, so on
+  the walkthrough's desk the lowest bar that keeps a 95% promise would pass a 59-act test about
+  14% of the time. Among the preset edges whose exact bound keeps the promise on the development
+  rows, with a group counted once, `freeze` proposes the lowest whose estimated chance of passing
+  the plan reaches 80% (else the best), and shows every edge's coverage, wrong groups, bound and
+  odds. The estimate is made on the rows the bar was chosen on, so it flatters the bar, and the
+  planned test remains the judge. `--act-above` overrides it; the Wilson scan's bar is the
+  fallback when no edge keeps the promise, with its odds stated.
+- **A new grade, `backtested`,** between `measured` and `estimated`: the plan's exact bound on a
+  sealed historical holdout, read by one configuration, shadow only. `check --require
+  backtested` is allowed; it never satisfies `--require measured` and never promotes.
+- **Readers that know a gate's own plan.** `report`, `check` and `trail` take `--dir` or `--lock`
+  and grade with the frozen gate's plan (its cap per group, label sources, adjudication, model
+  pin and phase boundary) instead of a plan rebuilt from the target alone.
+- **Review queues.** `review --planned` offers the acts of a frozen gate's fixed samples (the
+  sealed holdout's, then the planned sample's) that have no settled label the plan reads: acts on
+  cases nobody answered, and under `confirm-wrong` acts whose "wrong" awaits another reviewer.
+  Both samples are fixed by position before a label is read, so its labels count.
+  `review --nominated` draws from rows where a referee contradicted the gate or the record; its
+  labels find errors and fit nothing on their own.
+- **A referee is a second gate.** `ratchet referee` asks a model of another family the same
+  question about each stored state and writes its answers as rows of `<gate>.referee`, tagged
+  `of:<row>`, never as labels.
+- **Claude Code transcripts as cases** (`ratchet ingest --source claude-code`), with the hook's
+  scrubbed subjects and digests, and the tool gate as a gate file
+  (`examples/cases/agent-tool.gate.json`). A person's recorded decision is an answer; a
+  classifier's, rule's or mode's ruling, an error and an interrupt are observations.
+- **An agent skill ships in the package** (`skills/ratchet-onboard/SKILL.md`, printed by
+  `ratchet guide`), and `ratchet schema` prints JSON Schemas for the three files.
+- **Simulations 17 to 19** (`docs/sim-results.md`): a holdout read more than once, clustered
+  acts in a planned sample, and what reviewing disagreements repairs in a noisy record.
+
+**Evidence changes in this entry.** Each changes what a gate's rows may prove; none moves an
+existing ledger, because each reads a tag or a field no existing row carries.
+
+- A row tagged `origin:history` is never a planned act: it can fit a bar and support an estimate
+  and cannot fill a planned sample, promote a gate or read as `measured` **(evidence)**.
+- A row tagged `selection:targeted` or `selection:unknown` is never an unselected row and never
+  a planned act, including in the fallback fit over all rows **(evidence)**.
+- `Outcome.queue` records the review queue a label came through. A row whose admitted labels all
+  came through a targeted queue (`denied`, `nominated`) is read by no scorer: it fits no bar and
+  supports no estimate, and `report` counts such rows on their own **(evidence)**. A planned or
+  sealed sample is a different thing: it is fixed by position before any label is read, so it
+  reads whatever admitted label each of its acts carries, whichever queue collected it. A label
+  with no queue reads as before.
+- A reader that grades with a checkpoint (`report`, `check`, `trail` and `status` with a lock)
+  honours a phase that began on an empty ledger only where `Rollout` would: when the ledger's
+  first row carries that checkpoint's witness. Before, such a checkpoint read against another
+  ledger of the same gate could grade `measured` where `Rollout` held shadow **(evidence)**.
+- The default trust registry gains `case:blind`, `case:census`, `case:assisted` (moment),
+  `case:inferred` and `case:outcome` (consequence).
+
+### Changed: review, rollout and reports
+
+- `ratchet review` writes each answer to the ledger as it is given (a crash or a closed terminal
+  keeps every answer so far; a label's `at` is when it was given), and `review` and `freeze`
+  refuse to run without a terminal: a blind label and an approval are a person's, and piped
+  answers cannot be told from a script's. Harnesses that drive review in-process through
+  `ReviewIo` are unaffected.
+- The uniform review draw keeps its population: a row reviewed only through a targeted queue
+  stays in the draw and is asked again when drawn, where before a denials-first pass removed
+  those rows from every later uniform sample **(evidence)**.
+- A rollout first evaluated on an empty ledger keeps its planned sample across a restart. The
+  checkpoint carries a nonce (`emptyAnchor`) and the phase's first row carries a witness, written
+  through a new optional ledger capability, `Ledger.stampFirstAppend`, which `MemoryLedger` and
+  `JsonlLedger` implement and an application's ledger may. Without it, or with a row from before
+  the boundary, the controller resets to shadow as it always has. An older reader rejects the new
+  checkpoint key and starts fresh in shadow.
+- `gradeOf` and `buildProfile` refuse `unregistered` in `sources` at runtime, as they refused
+  `consequence`; before, only the type did.
+- `Engine.report().byQuestion` leaves out second-opinion rows (`of:` tag), which would otherwise
+  sit beside the rows they second and move the question's grade; they stay in their own gate's
+  figures and in spend.
+- The CLI's top-level help is organised around its two jobs, onboarding a decision and reading a
+  ledger.
+
 ### Added: minimal recipe forge
 
 - `bun run forge` turns reviewed SKUby-style case exports into a flagship-authored draft

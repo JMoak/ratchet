@@ -19,22 +19,26 @@
  * Both read only the current configuration's rows (`currentConfiguration`).
  */
 
+import type { AcceptancePlan, ResolvedPlan } from "../acceptance.ts";
 import { borrowFor } from "./borrow.ts";
 import type { FittedThreshold } from "./calibration.ts";
 import { fitThreshold, inferGoIsYes, scoredForAct, wilsonLower } from "./calibration.ts";
 import {
   type BorrowedVia,
+  type Configuration,
   currentConfiguration,
-  type EvidenceGrade,
   type FittedFrom,
+  type GradeOptions,
+  type GradeReading,
   gradeOf,
   REPORT_DEFAULTS,
   type ReportLevers,
+  sameConfiguration,
 } from "./evidence.ts";
 import { actRows, type ExactBar, fitExactBar } from "./exact-bar.ts";
 import { type DecisionRecord, settledWithoutAnswer } from "./ledger.ts";
 import type { CalibrationProfile } from "./profile.ts";
-import { DEFAULT_TRUST, type TrustRegistry } from "./sources.ts";
+import { DEFAULT_TRUST, type FitClass, type TrustRegistry } from "./sources.ts";
 
 /** Levers with every default filled and each checked. Throws on one out of range. */
 export function resolveLevers(levers: Partial<ReportLevers> = {}): ReportLevers {
@@ -81,14 +85,24 @@ export interface ActBar {
  */
 export function fitActBar(
   rows: readonly DecisionRecord[],
-  opts: { readonly trust?: TrustRegistry; readonly target: number; readonly minSupport: number },
+  opts: {
+    readonly trust?: TrustRegistry;
+    readonly sources?: readonly FitClass[];
+    readonly target: number;
+    readonly minSupport: number;
+  },
 ): ActBar {
   const { current } = currentConfiguration(rows);
   const trust = opts.trust ?? DEFAULT_TRUST;
   const goIsYes = inferGoIsYes(current).goIsYes;
-  const trusted = scoredForAct(current, { trust, goIsYes });
+  const filter = {
+    trust,
+    goIsYes,
+    ...(opts.sources !== undefined ? { sources: opts.sources } : {}),
+  };
+  const trusted = scoredForAct(current, filter);
   if (trusted.length === 0) return {};
-  const unselected = scoredForAct(current, { trust, goIsYes, unselectedOnly: true });
+  const unselected = scoredForAct(current, { ...filter, unselectedOnly: true });
   const onUnselected = unselected.length >= opts.minSupport;
   const fitSet = onUnselected ? unselected : trusted;
   const fitted = fitThreshold(fitSet, opts.target, opts.minSupport, { conservative: true });
@@ -108,7 +122,14 @@ const dec = (x: number): string => x.toFixed(3);
  * One sentence for an act bar: where to act and what it rests on, or why there is no bar to act
  * at, saying so when the point estimate has one that the rows are too few to bound.
  */
-export function describeActBar(bar: ActBar, levers: ReportLevers): string {
+export function describeActBar(
+  bar: ActBar &
+    Pick<GradeReading, "backtest"> & {
+      readonly targeted?: number;
+      readonly selectedCases?: number;
+    },
+  levers: ReportLevers,
+): string {
   const promise = pct(levers.target);
   const from =
     bar.fittedFrom === "all"
@@ -124,7 +145,20 @@ export function describeActBar(bar: ActBar, levers: ReportLevers): string {
         : "";
     return `act above ${dec(f.threshold)}: acting was right on ${pct(f.accuracy)} of the ${f.n} rows at or above it (${pct(f.coverage)} of ${from}), lower end of the 95% interval ${pct(lower)} >= ${promise}${point}`;
   }
-  if (bar.fitRows === undefined) return "no act bar: no labelled row of a trusted source";
+  if (bar.fitRows === undefined) {
+    const excluded = [
+      ...(bar.targeted
+        ? [`${bar.targeted} labelled only through a targeted queue (denied or nominated)`]
+        : []),
+      ...(bar.selectedCases
+        ? [`${bar.selectedCases} from cases whose selection is targeted or unknown`]
+        : []),
+      ...(bar.backtest ? ["sealed holdout rows do not fit a bar"] : []),
+    ];
+    return excluded.length
+      ? `no act bar: no eligible labels (${excluded.join(", ")})`
+      : "no act bar: no labelled row of a trusted source";
+  }
   if (p !== undefined) {
     const lower = wilsonLower(p.accuracy, p.n);
     return `no act bar: too few rows for one at ${promise}; the point estimate clears it above ${dec(p.threshold)} (${pct(p.accuracy)} of ${p.n} rows) but the lower end of its 95% interval is ${pct(lower)}, so label more before acting on it (fitted on ${from})`;
@@ -160,6 +194,7 @@ export function exactBarFor(
   rows: readonly DecisionRecord[],
   opts: {
     readonly trust?: TrustRegistry;
+    readonly sources?: readonly FitClass[];
     readonly target: number;
     readonly minSupport: number;
     readonly group?: { readonly tagPrefix: string };
@@ -172,6 +207,7 @@ export function exactBarFor(
     actRows(current, {
       trust,
       goIsYes,
+      ...(opts.sources !== undefined ? { sources: opts.sources } : {}),
       ...(unselectedOnly ? { unselectedOnly: true } : {}),
       ...(opts.group !== undefined ? { group: opts.group } : {}),
     });
@@ -300,8 +336,12 @@ export function describeBattery(b: BatteryReadout): string {
 }
 
 /** What `gateEvidence` reads a gate with. */
-export interface GateEvidenceOptions {
+export interface GateEvidenceOptions extends Pick<GradeOptions, "gateHistory" | "checkpoint"> {
   readonly levers?: Partial<ReportLevers>;
+  /** The gate's actual plan takes precedence over a target-only default. */
+  readonly plan?: AcceptancePlan | ResolvedPlan;
+  /** A locked gate's rubric, policy and evidence version, even if another draft came later. */
+  readonly configuration?: Configuration;
   /** How label sources map to trust classes. Default `DEFAULT_TRUST`. */
   readonly trust?: TrustRegistry;
   /**
@@ -326,10 +366,9 @@ export interface GateEvidenceOptions {
 }
 
 /** A gate's bar and grade, and the levers they were read with. */
-export interface GateEvidence {
+export interface GateEvidence extends GradeReading {
   readonly levers: ReportLevers;
   readonly bar: ActBar;
-  readonly grade: EvidenceGrade;
   /** Set on a battery's combined rows. */
   readonly battery?: BatteryReadout;
   /** Set only when `exact` was asked for: the exact bar beside `bar`, which it does not replace. */
@@ -345,37 +384,55 @@ export interface GateEvidence {
  * bar: otherwise a gate with 20 to 29 labels lost the borrowed bar and graded none.
  */
 export function gateEvidence(
-  rows: readonly DecisionRecord[],
+  records: readonly DecisionRecord[],
   opts: GateEvidenceOptions = {},
 ): GateEvidence {
-  const levers = resolveLevers(opts.levers);
+  const rows = rowsForPlan(records, opts);
+  const levers = resolveLevers({
+    ...opts.levers,
+    ...(opts.plan ? { target: opts.plan.target } : {}),
+  });
   const trust = opts.trust ?? DEFAULT_TRUST;
   const measurable = opts.measurable ?? true;
-  const bar = fitActBar(rows, { trust, target: levers.target, minSupport: levers.minSupport });
+  const sources = opts.plan?.sources !== undefined ? { sources: opts.plan.sources } : {};
+  const bar = fitActBar(rows, {
+    trust,
+    ...sources,
+    target: levers.target,
+    minSupport: levers.minSupport,
+  });
   // A promise of 1 has no finite planned sample, so it can be fitted to but never measured.
   const planned = measurable && levers.target < 1;
   const profiles = opts.profiles ?? [];
   const lent =
     opts.borrowed === undefined && measurable && profiles.length > 0
-      ? borrowFor(rows, profiles, {
+      ? borrowFor(records, profiles, {
           target: levers.target,
           ...(opts.pin !== undefined ? { model: opts.pin } : {}),
         })
       : undefined;
-  const grade = gradeOf(rows, {
-    ...(planned ? { plan: { target: levers.target } } : {}),
-    ...(planned && opts.model !== undefined ? { model: opts.model } : {}),
-    trust,
-    minEstimated: levers.minEstimated,
-    ...(opts.borrowed !== undefined ? { borrowed: opts.borrowed } : {}),
-    ...(lent !== undefined ? { borrowed: lent.via, stale: lent.stale } : {}),
-  });
+  const reading = gradeOf(
+    rows,
+    {
+      ...(planned ? { plan: opts.plan ?? { target: levers.target } } : {}),
+      ...(planned && opts.model !== undefined ? { model: opts.model } : {}),
+      gateHistory: opts.gateHistory ?? records,
+      ...(opts.checkpoint !== undefined ? { checkpoint: opts.checkpoint } : {}),
+      ...sources,
+      trust,
+      minEstimated: levers.minEstimated,
+      ...(opts.borrowed !== undefined ? { borrowed: opts.borrowed } : {}),
+      ...(lent !== undefined ? { borrowed: lent.via, stale: lent.stale } : {}),
+    },
+    true,
+  );
   const battery = batteryReadout(rows);
   const exact =
     opts.exact === undefined
       ? undefined
       : exactBarFor(rows, {
           trust,
+          ...sources,
           target: levers.target,
           minSupport: levers.minSupport,
           ...(opts.exact.group !== undefined ? { group: opts.exact.group } : {}),
@@ -383,8 +440,23 @@ export function gateEvidence(
   return {
     levers,
     bar,
-    grade,
+    ...reading,
     ...(battery !== undefined ? { battery } : {}),
     ...(exact !== undefined ? { exact } : {}),
   };
+}
+
+/** A locked pin applies to fitting and estimation too. The legacy --model flag alone
+ * only scopes the planned sample and checks for drift. Keep all models for prior reads. */
+export function rowsForPlan(
+  rows: readonly DecisionRecord[],
+  opts: Pick<GateEvidenceOptions, "plan" | "model" | "configuration">,
+): readonly DecisionRecord[] {
+  const { configuration, model, plan } = opts;
+  if (!configuration && (!plan || model === undefined)) return rows;
+  return rows.filter(
+    (r) =>
+      (!configuration || sameConfiguration(r, configuration)) &&
+      (model === undefined || r.model === model),
+  );
 }

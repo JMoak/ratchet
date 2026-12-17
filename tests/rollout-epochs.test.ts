@@ -221,7 +221,17 @@ describe("rollout evidence epochs", () => {
     });
     const restored = new Engine({ oracle: oracle(), ledger }).gate({
       ...spec,
-      rollout: { ...spec.rollout, checkpoint: empty },
+      // A checkpoint written before empty targets got an anchor.
+      rollout: {
+        ...spec.rollout,
+        checkpoint: {
+          format: 3,
+          scopeHash: empty.scopeHash,
+          mode: "shadow",
+          afterId: null,
+          rejected: false,
+        },
+      },
     });
     expect(await restored.rollout.evaluate()).toMatchObject({
       mode: "shadow",

@@ -1,0 +1,31 @@
+{
+  "schema": "ratchet.map/1",
+  "task": "refund.approve",
+  "id": "request_id",
+  "at": "requested_at",
+  "group": "customer_id",
+  "selection": {
+    "kind": "census",
+    "population": "Every refund request the synthetic desk receives"
+  },
+  "input": {
+    "plan": { "from": "plan", "type": "string" },
+    "amount": { "from": "amount", "type": "number" },
+    "currency": { "from": "currency", "type": "string" },
+    "prior_refunds": { "from": "prior_refunds", "type": "number" },
+    "purchased_at": { "from": "purchased_at", "type": "date" },
+    "requested_at": { "from": "requested_at", "type": "date" },
+    "reason": { "from": "reason", "type": "text" }
+  },
+  "answer": {
+    "from": "decision",
+    "values": { "approved": true, "denied": false },
+    "skip": ["escalated"],
+    "at": "decided_at",
+    "source": "desk:agent",
+    "route": "direct",
+    "exposed": false,
+    "by": { "from": "decided_by", "person": ["agent:amira", "agent:tomas", "agent:wen"] }
+  },
+  "observations": [{ "property": "reversed", "from": "reversed", "type": "boolean" }]
+}

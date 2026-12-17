@@ -67,8 +67,20 @@ review rather than by a prompt) is backlog, not built.
 moment, not the call. keywork solved this by asking why; a hook cannot. The hook's denials are
 therefore handled as keywork handles older journals: a denial counts against the call until a
 blind review (`ratchet review --denied`) says otherwise, and the uniform blind sample bounds
-what the unreviewed approvals hide. A future version could read the harness transcript for the
-denial message; that format is undocumented, so it is not relied on.
+what the unreviewed approvals hide.
+
+**Claude Code's transcripts give a second way in.**
+[`ratchet ingest --source claude-code`](../cli.md#ingest)
+pairs each recorded call with its result. Where the hook infers a decision, the adapter reads
+the recorded approval or rejection. It also gets the calls that never prompted, with the same
+scrubbed subject and digests, grouped by session. A classifier's, rule's, mode's or hook's
+ruling is an observation. Only a person's decision about the call is an answer.
+
+On the machine the adapter was built on a person decided 3 of 97,272 calls
+([cases, Sources](cases.md#sources)). The value of the rest is a sampling frame. Freeze the
+gate, replay calls made afterwards and blind-review the acts the plan drew with
+[`review --planned`](../cli.md#review). This reads the transcripts separately. The hook still
+keeps only a hash of a run and still infers the answer to a prompt.
 
 ## What leaves the machine
 
@@ -257,7 +269,7 @@ reason a gate's evidence is read from labelled traffic rather than from the rule
 
 | Threat | Answer |
 | --- | --- |
-| A denial was steering, not a judgment | Every denial is blind-reviewed before the evaluation; the uniform sample bounds the rest. Denials that reviews keep flipping are a reason to add a transcript reader, not to lower the bar. |
+| A denial was steering, not a judgment | Every denial is blind-reviewed before the evaluation; the uniform sample bounds the rest. For Claude Code, the separate transcript reader can check whether a rejection was recorded. Only review can say what the person meant. |
 | Async hooks land out of order | Events are sorted by their own timestamps, taken when the hook started, not by file position. |
 | A session that never ends leaves prompts open | They stay out of the population until a later turn or the end settles them; `status` shows how many. |
 | Two replays at once | A lock file per harness, stale after ten minutes. |

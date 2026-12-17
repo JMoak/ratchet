@@ -1,4 +1,4 @@
-import type { ActBar } from "../ledger/bars.ts";
+import { type ActBar, rowsForPlan } from "../ledger/bars.ts";
 import {
   actWasRight,
   ece,
@@ -11,10 +11,11 @@ import {
   atLeast,
   type BorrowedVia,
   currentConfiguration,
+  describeBacktest,
   describeGrade,
   describeStray,
-  type EvidenceGrade,
   type FittedFrom,
+  type GradeReading,
   type StrayQuestion,
   strayQuestions,
 } from "../ledger/evidence.ts";
@@ -23,7 +24,6 @@ import type { CalibrationProfile } from "../ledger/profile.ts";
 import { COUNTED_SOURCES, type TrustClass, trustRegistry } from "../ledger/sources.ts";
 import {
   CliError,
-  ledgerPath,
   numberFlag,
   parseArgs,
   requiredNumber,
@@ -36,6 +36,10 @@ import {
   type CommandResult,
   countBy,
   dec,
+  describePlan,
+  EVIDENCE_FLAGS,
+  type EvidenceInput,
+  evidenceInput,
   findGate,
   type GateGroup,
   groupEvidence,
@@ -49,7 +53,7 @@ import {
 } from "./common.ts";
 import { readProfiles } from "./profile.ts";
 
-export const CHECK_USAGE = `Usage: ratchet check <ledger> --gate <id> --promise <p> [--require measured|estimated] [--min-rows 30] [--min-estimated 30] [--max-ece <e>] [--model <id>] [--window 500] [--trust <prefix>=<class> ...] [--profile <file> ...] [--min-support 30]
+export const CHECK_USAGE = `Usage: ratchet check [<ledger>] [--dir <dir>] [--lock <file>] [--gate <id>] [--promise <p>] [--require measured|backtested|estimated] [--min-rows 30] [--min-estimated 30] [--max-ece <e>] [--model <id>] [--window 500] [--trust <prefix>=<class> ...] [--profile <file> ...] [--min-support 30]
 
 The CI gate. Fails when the gate's evidence grade is weaker than --require, or when, in
 the most recent --window rows of the gate:
@@ -77,8 +81,9 @@ the gate is in shadow, including after a demotion: a gate acting on its own owes
 promise an exact bound, one in shadow is being asked whether it is on course. The line
 says which applied. The grade reads the gate's whole history, not the window, as "ratchet
 report" does. measured: the first acts of the gate's current shadow phase, fixed before
-their labels were read, reached --promise by an exact 95% lower bound with no wrong act
-(only rows --model answered, when it is given). estimated: a 95% Wilson interval on at
+their labels were read, reached --promise by the plan's exact lower bound (default
+95%, no wrong act). backtested: the sealed historical sample passed the same test,
+shadow only. estimated: a 95% Wilson interval on at
 least --min-estimated labelled unselected rows of the current configuration. Anything
 weaker is borrowed or none.
 
@@ -87,9 +92,12 @@ calibration, or minimum evidence. They remain in the operational window row coun
 Labels are read by the trust class of their source: acted accuracy and unselected ECE
 read only blind, census and unsourced labels, and no figure reads a consequence label.
 
-  --gate <id>        The gate to check. Required.
-  --promise <p>      Accuracy promised on acted rows, e.g. 0.98. Required.
-  --require <grade>  The weakest grade that passes: measured or estimated. Default
+  --dir <dir>        Read ledger.jsonl and, when present, gate.lock.json.
+  --ledger <file>    Override the directory's ledger instead of giving <ledger>.
+  --lock <file>      Use the locked gate, promise, plan, label sources and model pin.
+  --gate <id>        The gate to check. Required without a lock.
+  --promise <p>      Promised accuracy, e.g. 0.98. Required without a lock.
+  --require <grade>  The weakest grade: measured, backtested or estimated. Default
                      measured if the gate's newest row enforces, else estimated;
                      --require measured insists on the exact bound in shadow too.
   --min-rows <n>     Rows needed before accuracy or ECE is judged. Default 30.
@@ -102,7 +110,7 @@ read only blind, census and unsourced labels, and no figure reads a consequence 
   --window <n>       Most recent rows of the gate to judge. Default 500.
   --trust <p>=<c>    Read labels whose source starts <p> (channel:kind or channel:*) as
                      trust class <c>: blind, census, moment, consequence or unknown.
-                     Repeatable; laid over the defaults.
+                     Repeatable. Only without a lock.
   --profile <file>   A calibration profile a gate may be graded borrowed from until its
                      own labels grade it estimated, matched against --model when given,
                      else the model of its newest answered row. Borrowed never passes;
@@ -114,7 +122,7 @@ Prints one line, PASS or FAIL with the reason, and exits 0 on pass, 1 on fail,
 2 on a usage error or an unreadable ledger.
 `;
 
-export interface CheckOptions {
+export interface CheckOptions extends Pick<EvidenceInput, "plan" | "configuration" | "checkpoint"> {
   readonly gate: string;
   readonly promise: number;
   readonly minRows: number;
@@ -139,9 +147,9 @@ export interface CheckOptions {
 }
 
 /** What `--require` takes: a grade that is this gate's own labels. */
-export type RequiredGrade = "measured" | "estimated";
+export type RequiredGrade = "measured" | "backtested" | "estimated";
 
-export interface CheckResult {
+export interface CheckResult extends GradeReading {
   readonly gate: string;
   readonly pass: boolean;
   /** One line, PASS or FAIL first. */
@@ -151,7 +159,6 @@ export interface CheckResult {
   readonly windowRows: number;
   readonly gateRows: number;
   /** The gate's grade, read from its whole history (`groupEvidence`), and the grade required. */
-  readonly grade: EvidenceGrade;
   readonly require: RequiredGrade;
   /**
    * Why that grade: `--require` asked for it, or it is the default for a gate whose newest row
@@ -229,6 +236,7 @@ function actBarNote(bar: ActBar, promise: number, minSupport: number): string[] 
 /** Judge one gate against its promise. Pure: the ledger rows in, the verdict out. */
 export function checkGate(groups: readonly GateGroup[], opts: CheckOptions): CheckResult {
   const group = findGate(groups, opts.gate, "check");
+  const promise = opts.plan?.target ?? opts.promise;
   const ordered = byTime(group.rows);
   const recent = ordered.slice(-opts.window);
   const failures: string[] = [];
@@ -236,7 +244,9 @@ export function checkGate(groups: readonly GateGroup[], opts: CheckOptions): Che
   const trust = trustRegistry(opts.labelTrust);
   // Accuracy and calibration read the newest configuration's rows alone, as the grade does: a
   // looser policy or a new rubric earns nothing from labels the old one collected.
-  const current = new Set(currentConfiguration(group.rows).current.map((r) => r.id));
+  const evidence = rowsForPlan(group.rows, opts);
+  const filter = { trust, ...(opts.plan ? { sources: opts.plan.sources } : {}) };
+  const current = new Set(currentConfiguration(evidence).current.map((r) => r.id));
   const scoped = recent.filter((r) => current.has(r.id));
   const olderRows = recent.length - scoped.length;
 
@@ -258,26 +268,21 @@ export function checkGate(groups: readonly GateGroup[], opts: CheckOptions): Che
           : "requiring estimated: this gate is in shadow; pass --require measured to insist";
   // The grade reads the whole history: a planned sample is the first acts of its phase, and a
   // window sliding past them would turn it back into a moving one.
-  const { grade, bar, levers } = groupEvidence(group, trust, {
-    target: opts.promise,
-    ...(opts.minSupport !== undefined ? { minSupport: opts.minSupport } : {}),
-    ...(opts.model !== undefined ? { model: opts.model } : {}),
-    ...(opts.minEstimated !== undefined ? { minEstimated: opts.minEstimated } : {}),
-    ...(opts.borrowed !== undefined ? { borrowed: opts.borrowed } : {}),
-    ...(opts.profiles !== undefined ? { profiles: opts.profiles } : {}),
+  const { grade, backtest, bar, levers } = groupEvidence(group, trust, {
+    ...opts,
+    target: promise,
   });
   // The grade travels on every line, pass or fail, so no figure in it is read without it.
   const meets = atLeast(grade, required);
   const gradeNote = meets ? [describeGrade(grade)] : [];
-  if (!meets && required === "measured" && opts.promise >= 1) {
-    failures.push("requires measured evidence, which no planned sample can give a promise of 1");
+  if (!meets && required !== "estimated" && promise >= 1) {
+    failures.push(`requires ${required} evidence, which no planned sample can give a promise of 1`);
   } else if (!meets) failures.push(`requires ${required} evidence, has ${describeGrade(grade)}`);
 
   // Accuracy on the rows the policy acted on, among rows its confidence did not select.
-  const fallback = inferGoIsYes(group.rows).goIsYes;
+  const fallback = inferGoIsYes(evidence).goIsYes;
   const acted = scoped.filter(
-    (r) =>
-      r.outcome && !r.failedOpen && !isFixed(r) && isUnselected(r, { trust }) && r.soft === "act",
+    (r) => r.outcome && !r.failedOpen && !isFixed(r) && isUnselected(r, filter) && r.soft === "act",
   );
   const audit = acted.filter((r) => r.tags.includes("audit")).length;
   const shadow = acted.length - audit;
@@ -285,19 +290,19 @@ export function checkGate(groups: readonly GateGroup[], opts: CheckOptions): Che
   const accuracy = acted.length > 0 ? right / acted.length : undefined;
   const judged = acted.length >= opts.minRows;
   const slice = actedSlice(acted.length, shadow, audit);
-  if (judged && accuracy !== undefined && accuracy < opts.promise) {
+  if (judged && accuracy !== undefined && accuracy < promise) {
     failures.push(
-      `acted accuracy ${pct(accuracy)} on ${slice} is below the promise ${pct(opts.promise)}`,
+      `acted accuracy ${pct(accuracy)} on ${slice} is below the promise ${pct(promise)}`,
     );
   } else if (judged) {
-    notes.push(`acted accuracy ${pct(accuracy)} on ${slice} (promise ${pct(opts.promise)})`);
+    notes.push(`acted accuracy ${pct(accuracy)} on ${slice} (promise ${pct(promise)})`);
   } else {
     notes.push(`acted accuracy not judged: ${slice}, need ${opts.minRows}`);
   }
 
   // Calibration: unselected rows when there are enough of them, else every labelled row.
-  const unselected = scoredFromLedger(scoped, { unselectedOnly: true, trust });
-  const labelled = scoredFromLedger(scoped, { sources: COUNTED_SOURCES, trust });
+  const unselected = scoredFromLedger(scoped, { unselectedOnly: true, ...filter });
+  const labelled = scoredFromLedger(scoped, { sources: COUNTED_SOURCES, ...filter });
   const useUnselected = unselected.length >= opts.minRows;
   const eceRows = useUnselected ? unselected : labelled;
   const eceFrom: FittedFrom = useUnselected ? "unselected" : "all";
@@ -343,14 +348,23 @@ export function checkGate(groups: readonly GateGroup[], opts: CheckOptions): Che
     overrides.length > 0 ? [`trust ${overrides.map(([p, c]) => `${p}=${c}`).join(", ")}`] : [];
   const olderNote =
     olderRows > 0
-      ? `, ${olderRows} of them under an older policy, rubric or evidence version and not read`
+      ? opts.configuration
+        ? `, ${olderRows} outside the locked configuration or model pin`
+        : `, ${olderRows} of them under an older policy, rubric or evidence version and not read`
       : "";
   const windowNote = `window ${recent.length} of ${ordered.length} rows${olderNote}`;
-  const barNote = actBarNote(bar, opts.promise, levers.minSupport);
+  const barNote = actBarNote(bar, promise, levers.minSupport);
   const pass = failures.length === 0;
   // A renamed question's old rows still grade the gate until the evidence version moves: say so.
-  const strays = strayQuestions(group.rows);
-  const tail = [...trustNote, ...strays.map(describeStray), ...barNote, windowNote];
+  const strays = opts.configuration ? [] : strayQuestions(group.rows);
+  const tail = [
+    ...(backtest && grade.kind !== "backtested" ? [describeBacktest(backtest)] : []),
+    ...(opts.plan ? [describePlan(opts.plan, opts.model)] : []),
+    ...trustNote,
+    ...strays.map(describeStray),
+    ...barNote,
+    windowNote,
+  ];
   const line = pass
     ? `PASS ${group.key}: ${[requireNote, ...gradeNote, ...notes, ...tail].join("; ")}`
     : `FAIL ${group.key}: ${[...failures, requireNote, ...gradeNote, ...tail].join("; ")}`;
@@ -362,6 +376,7 @@ export function checkGate(groups: readonly GateGroup[], opts: CheckOptions): Che
     windowRows: recent.length,
     gateRows: ordered.length,
     grade,
+    ...(backtest !== undefined ? { backtest } : {}),
     require: required,
     requiredBy,
     olderRows,
@@ -387,6 +402,7 @@ export function check(argv: readonly string[]): Promise<CommandResult> {
       argv,
       {
         values: [
+          ...EVIDENCE_FLAGS,
           "gate",
           "promise",
           "require",
@@ -403,16 +419,27 @@ export function check(argv: readonly string[]): Promise<CommandResult> {
       "check",
     );
     if (p.booleans.has("help")) return { exitCode: 0, output: CHECK_USAGE };
-    const path = ledgerPath(p, "check");
-    const gate = requiredString(p, "gate", "check");
-    const promise = requiredNumber(p, "promise", { min: 0, max: 1, above: true }, "check");
+    const {
+      path,
+      gate = requiredString(p, "gate", "check"),
+      target: promise = requiredNumber(p, "promise", { min: 0, max: 1, above: true }, "check"),
+      ...input
+    } = await evidenceInput(p, "check");
     const required = p.values.get("require");
-    if (required !== undefined && required !== "measured" && required !== "estimated") {
-      throw new CliError(`--require must be measured or estimated, got "${required}"`, "check");
-    }
-    if (required === "measured" && promise === 1) {
+    if (
+      required !== undefined &&
+      required !== "measured" &&
+      required !== "backtested" &&
+      required !== "estimated"
+    ) {
       throw new CliError(
-        "no planned sample can bound a promise of 1, so it can never be measured: promise less, or --require estimated",
+        `--require must be measured, backtested or estimated, got "${required}"`,
+        "check",
+      );
+    }
+    if ((required === "measured" || required === "backtested") && promise === 1) {
+      throw new CliError(
+        `no planned sample can bound a promise of 1, so it can never be ${required}: promise less, or --require estimated`,
         "check",
       );
     }
@@ -420,12 +447,12 @@ export function check(argv: readonly string[]): Promise<CommandResult> {
     const minEstimated = numberFlag(p, "min-estimated", { min: 1, integer: true }, "check");
     const maxEce = numberFlag(p, "max-ece", { min: 0, max: 1 }, "check");
     const window = numberFlag(p, "window", { min: 1, integer: true }, "check") ?? 500;
-    const model = p.values.get("model");
     const labelTrust = trustFlag(p, "check");
     const minSupport = numberFlag(p, "min-support", { min: 1, integer: true }, "check");
     const profiles = await readProfiles(p, "check");
     const rows = await loadLedger(path, "check");
     const r = checkGate(groupGates(rows), {
+      ...input,
       gate,
       promise,
       minRows,
@@ -433,7 +460,6 @@ export function check(argv: readonly string[]): Promise<CommandResult> {
       ...(required !== undefined ? { require: required } : {}),
       ...(minEstimated !== undefined ? { minEstimated } : {}),
       ...(maxEce !== undefined ? { maxEce } : {}),
-      ...(model !== undefined ? { model } : {}),
       ...(labelTrust !== undefined ? { labelTrust } : {}),
       ...(profiles !== undefined ? { profiles } : {}),
       ...(minSupport !== undefined ? { minSupport } : {}),

@@ -25,6 +25,7 @@ import { judge } from "../src/questions.ts";
 import type { Decision } from "../src/types.ts";
 import { anytimeTables } from "./anytime.ts";
 import { barTables } from "./bars.ts";
+import { historyTables } from "./history.ts";
 import { labelTables } from "./labels.ts";
 import { fmt, heading, judgeItems, note, pct, table } from "./lib.ts";
 import { poolingTables } from "./pooling.ts";
@@ -741,6 +742,7 @@ anytimeTables();
 barTables();
 poolingTables();
 labelTables();
+historyTables();
 
 note(
   "Takeaways: independence and calibration are the two properties that make 80% compound; verification is what makes chains survive; the ledger is where all three are measured instead of assumed.",

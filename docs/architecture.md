@@ -1,6 +1,6 @@
 # Architecture
 
-Bun + TypeScript, strict, no runtime dependencies. One package. Everything is importable from
+Bun + TypeScript, strict, no runtime dependencies. One package. Its public API is in
 `src/index.ts`. The design of gates, states and recipes-through-the-engine is in
 `docs/design/gate-and-state.md`; this file maps the code as built. Figures cited as "e2e T<n>"
 come from the end-to-end evaluation of 2026-11-12 (`docs/e2e/`), run live on authored corpora (and, in T1, 200 real tool calls).
@@ -40,6 +40,7 @@ src/
     cascade.ts        escalate the unsure cases to a stronger tier
     chain.ts          runChain(): verify-then-commit ratchet for multi-step tasks
     frailty.ts        verifier frailty: predictChain, completionInterval, fitFrailty, escalateAfter
+  cases/              Export readers, case events, gate files, replay and the freeze (mapped below)
   ledger/
     ledger.ts         DecisionRecord, Ledger, MemoryLedger, JsonlLedger; decisionRows, inheritOutcome
     calibration.ts    brier, ece, reliability, riskCoverage, fitThreshold (accuracy and recall modes),
@@ -48,7 +49,8 @@ src/
     dependence.ts     a panel's within-class logit correlation and unanimity ceiling (measurements)
     sources.ts        label sources and their trust classes: parseSource, trustOf, DEFAULT_TRUST
     labels.ts         a row's label under a rule (latest, or confirm-wrong votes): readLabel
-    evidence.ts       the evidence grade (measured, estimated, borrowed, none): gradeOf, describeGrade
+    origin.ts         tags for case identity, selection, history, split, group and second opinions
+    evidence.ts       grades and the sealed backtest: gradeOf, describeGrade, describeBacktest
     bars.ts           a gate's act bar, grade and battery saturation, one reading for every surface
     exact-bar.ts      the exact fixed-sequence act bar over rows or groups (report --exact-bar)
     profile.ts        calibration profiles: buildProfile, mergeProfiles, borrowedBar, profileMatches
@@ -59,12 +61,14 @@ src/
     screen.ts         relevance() for compaction, screenMany() map-reduce, locate() / locateWith() chunks
     loop.ts           Hysteresis and Freshness for decision models inside control loops
     digest.ts         band, compare, relativeTime, count, pruneFields, lines: arithmetic in code
-  cli/                ratchet report / check / replay / review / trail / profile over a JSONL ledger (see bin/ratchet.ts)
+  cli/                Onboard a decision, read a ledger, review labels and run the harness hook
+  hook/               Claude Code and Codex prompt journals, scrubbed subjects and inferred answers
 bin/ratchet.ts        The CLI entry point
 sim/                  The thesis as runnable tables (bun run sim -> docs/sim-results.md)
 examples/tool-gate.ts PreToolUse gate: shadow -> label -> fit -> enforce -> audit, as registered gates
 examples/quickstart.ts Live triage of one message through Jev via OpenRouter
 examples/arcade/      Four browser duels on seeded worlds; loopback server, optional capped live oracle
+examples/cases/       A refund desk from export to enforcement with a simulated judge (bun run cases)
 examples/trail/       The decision trail viewer: a loopback server over src/cli/trail.ts and one static page
 experiments/pilot/    Sourced shadow fixtures, frozen-policy evidence experiment, static chart report
 scripts/set-key.ps1   Hidden-input prompt that writes API keys to the gitignored .env
@@ -469,12 +473,12 @@ the CLI's `--trust`) and returns `blind`, `census`, `moment`, `consequence`, `un
 `scoredFromLedger`, `scoredWithTruth` and `memberCorrelation` default to blind, census and
 unknown, which is also what a bar is fitted on (`FitOptions.sources`) and what an acceptance
 test reads (`AcceptancePlan.sources`, `RolloutSettings.sources`); consequence and unregistered
-cannot be named in either. Reports count moment labels in `labelled` and accuracy but never in
-a fit, and consequence labels only in their own `consequence` column. Only an absent source is
-`unknown`, which reads as labels always have, so ledgers, fixtures and plan hashes from before
-sources do not move. A source that is present but malformed or that no registry entry names is
-`unregistered`: it fits, grades and promotes nothing and is not counted in `labelled`, and
-reports count and name such sources (the CLI prints them under "Unregistered label sources").
+cannot be named in either. By default a ledger-only report counts moment labels in `labelled`
+and accuracy. A locked report uses the plan's sources. Consequences have their own column.
+Only an absent source is `unknown`, which reads as labels always have, so ledgers, fixtures
+and plan hashes from before sources do not move. A present source that is malformed or
+that no registry entry names is `unregistered`. It fits, grades and promotes nothing and is
+left out of `labelled`. Reports count and name such sources under "Unregistered label sources".
 In e2e T4, `accepted`, `Reverted:git` and `hook:inferred` each promoted a gate while they read
 as `unknown` (T4-09); register a new route with `labelTrust` before writing labels from it. The
 acceptance sample is still fixed without reading labels: an act whose only label is untrusted
@@ -489,9 +493,9 @@ so an anonymous second review confirms nothing. A vote is right or wrong as `rig
 it. No vote is unlabelled, no wrong vote is right, a lone wrong awaits a second review, a tie
 awaits a tie-break, and otherwise the majority wins, settled by its latest label (`readLabel`).
 `adjudicateRows` gives the rows a reader under the rule sees: the settling label as `outcome`,
-and no `outcome` while awaiting. Only the acceptance test reads the rule, and only under
-`adjudication: "confirm-wrong"`; demotion, fits, grades, reports and `check` read the latest
-label. The reasons and figures are in the [rollout guide](rollout.md#label-noise-and-confirm-wrong).
+and no `outcome` while awaiting. The acceptance test, sealed backtest, shadow rollout grade
+and a locked estimate read the plan's rule. Demotion, fitted bars and calibration read the
+latest label. The reasons and figures are in the [rollout guide](rollout.md#label-noise-and-confirm-wrong).
 
 ### Evidence grades
 
@@ -499,12 +503,17 @@ label. The reasons and figures are in the [rollout guide](rollout.md#label-noise
 the only place that does: `gradeOf(rows, opts)` returns the strongest `EvidenceGrade` the rows
 support. `measured` is an accepted planned sample (an `AcceptanceResult` a rollout evaluated,
 or a plan evaluated on the rows' current phase: the newest row's configuration, shadow rows
-since the last enforce row) with its exact bound, sample size and labels by trust class;
+since the last enforce row) with its exact bound, sample size and labels by trust class.
+`backtested` is the same bound on sealed history, with the group count, shadow only.
+`gradeOf(rows, opts, true)` returns a `GradeReading` so the historical test can be reported
+even while incomplete or when the prospective result outranks it.
+
 `estimated` is a Wilson interval (`wilsonInterval` in `calibration.ts`) on at least
 `minEstimated` (30) labelled unselected rows of trusted sources; `borrowed` is evidence the
 caller supplies that is not this gate's labels (a profile, or two models' disagreement, as data);
 `none` carries its reason as a sentence. Estimates, fitted bars, `check` and a report's
-calibration columns read only the current configuration (`currentConfiguration`): a row is
+calibration columns read only the current configuration. A lock selects it explicitly through
+`rowsForPlan` (including a recorded pin). Without one, `currentConfiguration` considers a row
 current when its evidence version is the gate's newest (gate-wide), its policy is one the gate's
 newest request used, and its policy and rubric hashes are the newest recorded for its own
 question id. Policy and rubric are matched per question because a gate used as an `Asker` asks
@@ -935,6 +944,73 @@ The [keywork tool gate](design/keywork-gate.md) (`experiments/keywork/`) replays
 person answered in keywork, Jordan's coding-agent harness, through a shadow gate, labels each
 row with the person's answer, and reports progress against a planned acceptance test.
 
+## Cases and gate files
+
+The [onboarding guide](onboarding.md) follows one decision through these modules. The
+[design](design/cases.md) says why the case exists before the gate. The commands under
+`src/cli/` own paths, terminal I/O and rendering. The work under `src/cases/` can run with an
+injected oracle and ledger, as [the walkthrough](../examples/cases/walkthrough.ts) does.
+
+| In `src/cases/` | Responsibility |
+| --- | --- |
+| `case.ts` | Parse and serialize `ratchet.case/1` events. Fold by task and id, reject conflicting snapshots and order answers by class. Derive the ledger source from route and exposure. |
+| `files.ts` | The map and gate file types. Both describe data in closed vocabularies so a draft carries no executable code. |
+| `read.ts` | Decode CSV or JSON Lines, retaining line numbers. A reader need know nothing about the decision. |
+| `profile.ts` | Measure columns and propose roles with reasons. This profiles an export, independently of the calibration profiles in `ledger/profile.ts`. |
+| `map.ts` | Parse the map and turn columns into typed inputs, answers and observations. Count failures before an import can silently change its population. |
+| `sources/claude-code.ts` | Join tool uses to results, reuse the hook's scrubbed subjects and digests and keep recorded human decisions separate from machine rulings. Sessions supply groups. |
+| `split.ts` | Assign recent groups to the holdout before fitting. Preserve existing assignments, including late history of a sealed group. |
+| `gatefile.ts` | Validate the vocabulary and references, compile a `GateSpec`, plan and input projection, and hash what determines the evidence. |
+| `validate.ts` | Run the projection and floors against development cases. Recompute support and check for leakage without trusting a draft's claims. |
+| `schema.ts` | JSON Schemas for one case event, a map and a gate. Cross-field and data checks stay in the parsers and validator. |
+| `run.ts` | Schedule cases and label repairs for both preview and replay. A shadow engine records decisions and a separate controller evaluates the frozen gate on the same ledger. |
+| `bar.ts` | Compare preset bars on development groups and estimate the chance of passing the planned test. This is a choice before the test, separate from the fixed-sequence fit in `ledger/exact-bar.ts`. |
+| `lock.ts` | Check and serialize `ratchet.lock/1`. Rebuild the approved gate and its projection with `gateFromLock`. |
+| `referee.ts` | Pair a second gate's answers with the first by row id, question and state. Compute disagreement and nominations without writing labels. |
+
+**From a file to a row.** `init.ts` turns the profile into drafts. `ingest.ts` routes either
+reader's events to `cases.jsonl` and `holdout.jsonl`. Only the snapshot's `input` enters
+`project`. The compiler builds fields, digests and untrusted spans, compiles floors over the
+entries and adds a one-way-door floor when `reversible` is false. The task, question, state
+mapping, floors, reversibility, label settings, requested model and go polarity determine
+`evidenceVersion`. The policy and acceptance plan have their own hashes.
+
+`validate.ts` shows what that projection and those floors do. `shadow.ts` runs cases oldest
+first within a stage. A row carries `case:<task>:<id>` and, where supplied, `group:<group>`.
+A matching successful decision can be reused. Only after the ruling does the runner attach
+valid answers as [sourced labels](cli.md#label-sources-and---trust). A later export or a
+restart between those writes can complete the row without another call. Observations stay
+in the case file.
+
+**From a row to a grade.** `src/ledger/origin.ts` names the tags so the evidence code can
+enforce the boundary without reading cases or knowing which importer wrote them.
+
+- `isSelectedCase` recognises `selection:targeted` and `selection:unknown`. Both exclude a
+  row from fits and fixed samples. Separately, `targetedOnly` in `calibration.ts` reads
+  `Outcome.queue` across admitted labels. `isUnselected` and `scores` keep targeted-only
+  reviews and sealed history out of estimates and fits, even the fallback fit on all rows.
+- `isHistory` reads `origin:history`. Development history can fit a bar (`split:dev` on the
+  original split). `isPlannedAct` in `acceptance.ts` excludes all history, even if appended
+  after the checkpoint. `evaluateHoldout` takes only historical shadow acts marked
+  `split:holdout`. `priorReaders` in `evidence.ts` checks earlier configurations of this gate
+  for the same cases before awarding [`backtested`](design/evidence-grades.md#one-look-at-history).
+- `referee.ts` in the CLI writes the second opinion as a shadow row of `<gate>.referee` with
+  `of:<row>`. `isSecondOpinion` keeps it out of `Engine.report().byQuestion`. Its own gate
+  and the ledger's spend still include it.
+
+**Across the freeze.** `freeze.ts` gets a person's approval, updates the gate's bar and saves
+its configuration, provenance, freeze instant, recorded pin when available and initial rollout
+checkpoint in the lock. Its checksum detects edits. It cannot authenticate the approver.
+Frozen replay compares the source decision time with `frozenAt`, opens the holdout, asks
+prospective cases and updates the checkpoint. `status.ts` reads progress without saving it.
+In an application `gateFromLock(engine, lock)` restores the same projection and a gate in
+shadow. [Evaluate it over the same ledger](rollout.md#starting-from-an-export) before acting.
+
+`cli/workdir.ts` resolves conventional names and path overrides. `cli/common.ts` supplies
+`evidenceInput`, which gives `report`, `check` and `trail` the lock's plan and checkpoint.
+`cli/oracle.ts` selects a provider only for live requests. `cli/schema.ts` prints the file
+contracts and `cli/guide.ts` reads the packaged `skills/ratchet-onboard/SKILL.md`.
+
 ## Rollout
 
 `new Rollout({ gate, promisedAccuracy })` (or `gate.rollout`, built from the spec) reads only
@@ -956,6 +1032,14 @@ ledger order) or a return at the first audited error (with a zero-error plan, Do
 whose outgoing quality the promotion reason states). Each transition moves a
 ledger-order boundary past all existing target rows, including unlabelled rows. Late labels
 cannot revive a consumed phase. No timestamp comparison decides eligibility.
+
+An empty target has no last row to mark. The optional ledger method
+`stampFirstAppend?(stamp: FirstAppendStamp): string` reserves a witness on the writer.
+`MemoryLedger` and `JsonlLedger` share the first pending token per key, match the original
+row in append order before I/O and consume matching stamps in registration order. Rollout
+saves the token in `emptyAnchor` and verifies `detail.rolloutStarts` on the first target row
+against the scope, token and row id. Without proof a restart after rows arrive starts fresh
+in shadow ([restart rules](rollout.md#checkpoints-and-restart)).
 
 `checkpoint()` returns plain JSON for caller-owned persistence. Restore it through
 `RolloutSettings.checkpoint`; malformed, incompatible or missing anchors hold shadow. Every
@@ -1042,14 +1126,16 @@ compare it with the planned test and the window rule, and `rollout.md` says what
 
 ## CLI
 
-`bin/ratchet.ts` over a JSONL ledger. It groups rows by `gateId` and reads a battery's
-combined rows as the gate's decisions and its members as their own groups.
+`bin/ratchet.ts` dispatches through `src/cli/main.ts`. The [file commands](#cases-and-gate-files)
+build a record. The ledger commands group rows by `gateId` and read a battery's combined rows
+as the gate's decisions and its members as their own groups.
 
 - `report`: per gate, calibration, posture, the act bar and grade (read through `bars.ts`, as
   above), coverage, models seen, and any unregistered label sources.
-- `check`: exit 1 when a gate breaks its promise, its ECE bound or its pinned model; for CI.
+- `check` exits 1 when a gate falls short of the required grade or breaks its promise, its
+  ECE bound or its model pin.
 - `replay`: re-rule every recorded distribution under a new policy, without oracle calls.
-- `review`: blind labels for a seeded uniform sample of one judge gate's stored states.
+- `review` appends blind labels for one gate, by default on a seeded uniform sample.
 - `hook`: shadow a coding agent's permission prompts (below).
 - `trail`: how each decision was reached: every member answer, the pooled verdict, floor,
   action and label, with the act bar inferred from the rulings; the viewer in
@@ -1057,14 +1143,20 @@ combined rows as the gate's decisions and its members as their own groups.
 - `profile`: `build`, `show` and `merge` calibration profiles, which `report`, `check` and
   `trail` take as `--profile`.
 
+`review` and `freeze` require a terminal. Each completed review is appended immediately with
+its queue. `--planned` fills missing labels in the frozen gate's fixed samples, sealed first.
+`--nominated` samples referee contradictions. Rows reviewed only through this queue or
+`--denied` stay in the uniform draw.
+
 `review` shows each item's question with its state and records the reviewer's answer to that
 question before the model's answer is shown; on a battery it asks each member's question and
 records `memberTruths`, the battery's truth being their OR for `any`, their AND for `all`, and
 otherwise one more overall question. `--denied` reviews every denial, reading each
 row's label through its own go polarity, `--audits` reviews the blind-audit queue, the
 labels that can demote an enforcing gate, and `--adjudicate --reviewer <name>` reviews the acts
-whose "wrong" awaits a second review or a tie-break under `confirm-wrong`. It used to ask "Approve?" and record yes for
-whatever the question asked, which inverted every label on a "needs action?" gate (e2e T3-02).
+whose "wrong" awaits a second review or a tie-break under `confirm-wrong`. It used to ask
+"Approve?" and record yes for whatever the question asked, which inverted every label on a
+"needs action?" gate (e2e T3-02).
 
 `hook` journals Claude Code and Codex hook events under `~/.ratchet/hooks/<harness>/`;
 `replay` resolves each prompt from what happened next and asks the `agent.tool.<harness>` gate
@@ -1120,7 +1212,6 @@ switched a check off (`HUSKY=0`, `--no-verify`, `GOFLAGS=-insecure`). `HOOK_EVID
 
 ## Command line
 
-`bin/ratchet.ts` reads a JSONL ledger and answers three questions: what does the record say
-(`report`), is a gate still keeping its promise (`check`, for CI), and what would a new bar
-have done on recorded traffic (`replay`). Details and example output: `docs/cli.md`. The design
+[The CLI reference](cli.md) gives the flags, files, exit codes and example output for both
+paths. The design
 brief behind gates, state and recipes is `docs/design/gate-and-state.md`.

@@ -353,5 +353,64 @@ Exact, no simulation. The 149-act zero-error plan passes only if no act is label
 
 Reading it: a reviewer's false "wrong" spends the plan's whole error budget by itself, so a perfect gate passes only 15.3% of the time at 1.25% and 4.9% at 2%, while confirming every "wrong" restores most of the plan's power for a few extra reviews per 149 acts. It assumes reviewers err independently at the same rates: a blind spot they share with each other or with the model (acts that look routine and are not) defeats a second review, and two misses can now overturn a true "wrong", which only seeded known errors can measure.
 
+
+## 17. A holdout read more than once: 149 clean acts at a 98% promise, several candidates
+
+Exact, no simulation. Each candidate gate is right on an act with probability p and is tested on the same 149-act holdout with no error allowed. An act's outcome is common to every candidate with the probability in the column head (candidates fail on the same hard cases) and independent otherwise; at 0% the candidates are independent attempts, at 100% they are one gate tried repeatedly. The cell is the chance that at least one candidate passes, which is the chance a gate no better than p is reported as having met the promise.
+
+| precision p | candidates | 0% of errors shared | 50% of errors shared | 90% of errors shared | 100% of errors shared |
+| ----------- | ---------- | ------------------- | -------------------- | -------------------- | --------------------- |
+| 98%         | 1          | 4.9%                | 4.9%                 | 4.9%                 | 4.9%                  |
+| 98%         | 2          | 9.6%                | 8.8%                 | 6.2%                 | 4.9%                  |
+| 98%         | 5          | 22.3%               | 15.8%                | 6.7%                 | 4.9%                  |
+| 98%         | 10         | 39.7%               | 20.4%                | 6.7%                 | 4.9%                  |
+| 98%         | 20         | 63.6%               | 22.2%                | 6.7%                 | 4.9%                  |
+| 97%         | 1          | 1.1%                | 1.1%                 | 1.1%                 | 1.1%                  |
+| 97%         | 2          | 2.1%                | 2.0%                 | 1.5%                 | 1.1%                  |
+| 97%         | 5          | 5.2%                | 4.3%                 | 1.7%                 | 1.1%                  |
+| 97%         | 10         | 10.2%               | 6.8%                 | 1.7%                 | 1.1%                  |
+| 97%         | 20         | 19.3%               | 9.2%                 | 1.7%                 | 1.1%                  |
+
+Reading it: one look is a 5% test (4.9% for a gate exactly at the promise). At least one of twenty independent candidates passes 64% of the time, and 22% when half their errors are shared. Recording the looks does not repair this and spending the 5% across them needs fresh rows for each, so a sealed holdout is read by one configuration and any later configuration that asks the same cases is told how many read them first. A second confirmation needs new cases.
+
+
+## 18. Clustered acts in a planned sample: acts or groups as the unit
+
+Exact, no simulation. A gate exactly at 98% is tested on 149 acts with no error allowed. In the first column the acts are fifteen groups (fourteen of ten and one of nine: sessions, customers), and a group's acts share one outcome with probability rho and are independent otherwise, so rho is their pairwise error correlation. In the second the plan takes one act from each of 149 groups. The cell is the chance the test passes: the false-qualification rate, which the plan states as 5%.
+
+| rho within a group | 149 acts in 15 groups | one act from each of 149 groups |
+| ------------------ | --------------------- | ------------------------------- |
+| 0.0                | 4.93%                 | 4.93%                           |
+| 0.2                | 8.82%                 | 4.93%                           |
+| 0.6                | 26.50%                | 4.93%                           |
+| 1.0                | 73.86%                | 4.93%                           |
+
+Reading it: counting correlated acts as independent trials multiplies the false-qualification rate by 5.4 at rho = 0.6 and by 15 when a group's acts are one outcome. One act per group holds the stated level whatever rho is, and the claim is then about groups: precision over all acts also needs the groups' sizes to be representative. A gate file's plan defaults to one act per group, and a map that names no group claims its cases are independent.
+
+
+## 19. Noisy historical labels at a 98% promise: what reviewing disagreements repairs
+
+Exact, no simulation. The recorded answer is wrong on a right act with probability f, and on the share m of the gate's own errors it is wrong the same way, so gate and record agree there. The 149-act zero-error test is read three ways: against the raw record; after a perfect blind re-review of every disagreement, which removes the record's false "wrong"s and leaves the gate's errors the record caught; and the truth, which no review of disagreements sees.
+
+| gate precision | record wrong on a right act (f) | gate errors the record repeats (m) | P(pass), raw record | P(pass), disagreements reviewed | errors left invisible |
+| -------------- | ------------------------------- | ---------------------------------- | ------------------- | ------------------------------- | --------------------- |
+| 100%           | 2%                              | 0%                                 | 4.93%               | 100.00%                         | 0.00%                 |
+| 100%           | 5%                              | 0%                                 | 0.05%               | 100.00%                         | 0.00%                 |
+| 98%            | 2%                              | 0%                                 | 0.24%               | 4.93%                           | 0.00%                 |
+| 98%            | 2%                              | 10%                                | 0.33%               | 6.68%                           | 0.20%                 |
+| 98%            | 2%                              | 50%                                | 1.14%               | 22.37%                          | 1.00%                 |
+| 95%            | 2%                              | 50%                                | 0.12%               | 2.30%                           | 2.50%                 |
+
+A perfect gate fails the raw record almost always (4.9% at f = 2%), and reviewing disagreements restores it. The same review makes a gate at 98% pass 22% of the time when the record repeats half its errors, because those acts never enter the queue. Bounding the true error needs a uniform blind sample of the agreements as well:
+
+| error mass confirmed by review (b) | clean agreements needed | bound on true error                |
+| ---------------------------------- | ----------------------- | ---------------------------------- |
+| 0.0%                               | 144                     | b + 97%·(1 − 0.05^(1/144)) = 2.00% |
+| 0.5%                               | 193                     | b + 97%·(1 − 0.05^(1/193)) = 1.99% |
+| 1.0%                               | 290                     | b + 97%·(1 − 0.05^(1/290)) = 2.00% |
+| 1.5%                               | 580                     | b + 97%·(1 − 0.05^(1/580)) = 2.00% |
+
+With disagreements on 3% of acts all reviewed, the bound on true error is b plus the agreement share times the exact one-sided 95% bound from k clean uniformly drawn agreements. Reaching 2% takes 144 of them when review confirmed no error and 290 when it confirmed 1%: about the size of the planned sample, on top of the disagreement reviews. So disagreement review is how errors in a record are found, and a planned sample with `confirm-wrong` is still how a gate is qualified.
+
 Takeaways: independence and calibration are the two properties that make 80% compound; verification is what makes chains survive; the ledger is where all three are measured instead of assumed.
 

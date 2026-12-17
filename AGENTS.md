@@ -18,6 +18,9 @@ says what is next. The research that shaped the design lives in `research_notes/
 | Tests | `bun x vitest run` (or `bun run test`) |
 | Simulation tables | `bun run sim` (regenerate `docs/sim-results.md` with `bun sim/main.ts > docs/sim-results.md`) |
 | Demo gate | `bun run demo` |
+| Onboarding walkthrough (export to a qualified gate, simulated judge, no key) | `bun run cases` (`docs/onboarding.md`) |
+| Onboard a decision from an export | `bun run ratchet init\|ingest\|validate\|shadow\|freeze\|status --dir <dir>` (`docs/onboarding.md`; `shadow` is a dry run without `--live`; `freeze` and `review` need a terminal and are a person's) |
+| Second opinion | `bun run ratchet referee --dir <dir> --model <id>` (another family's answers as a second gate's rows, never labels) |
 | Arcade (four browser duels, loopback, no key) | `bun run arcade` (`docs/arcade.md`) |
 | Live quick start (needs `.env`) | `bun run quickstart` |
 | Live experiments (needs `.env`, budget-capped $0.50) | `bun run live` (writes `docs/live-results.md` when redirected; see `experiments/live/main.ts`) |
@@ -52,6 +55,13 @@ path; use `bun x`.
 9. **Keep rubrics in English** even for non-English states; translated questions cost accuracy.
 10. **Git:** the user commits. Agents never run `git commit` or `git push` unless asked in the
    current conversation.
+11. **History never qualifies a gate.** A row replayed from a decision made before a gate was
+    frozen (`origin:history`) can fit a bar and support an estimate; it is never a planned act.
+    A sealed holdout is read by one configuration and earns `backtested`, shadow only.
+12. **Nothing a model says is a label.** A referee's answer is a decision row of its own gate; a
+    machine's past ruling is an observation on a case. Only a person's answer, sourced and
+    classed in code, is ever fitted on or accepted, and a targeted or undescribed selection is
+    never an unselected row.
 
 ## Code style
 
@@ -73,12 +83,25 @@ path; use `bun x`.
 - Strategies: `src/compound/`. Oracles: `src/oracles/`. Ledger and calibration: `src/ledger/`.
   Two keys: `src/compound/concur.ts`; chain frailty: `src/compound/frailty.ts`.
 - Exact fixed-sequence act bar: `src/ledger/exact-bar.ts` (printed by `ratchet report
-  --exact-bar`; Rollout and `check` do not read it). Built, read by nothing yet: small-sample
+  --exact-bar`; Rollout and `check` do not read it). `ratchet freeze` proposes its bar from the
+  same preset edges, chosen for the planned test's odds: `src/cases/bar.ts`. Built, read by nothing yet: small-sample
   calibrators `src/ledger/calibrators.ts` and panel measurements `src/ledger/dependence.ts` (the
   fitted pool built on them was measured and not shipped:
   `experiments/e2e/t5-compound/fitted-pool.ts`).
 - Floors, including entry rules over the builder's entries (`floorOn`, `entryFloor`, `allowOn`):
   `src/floors.ts`.
+- Onboarding from decisions already made (`docs/design/cases.md`, guide `docs/onboarding.md`):
+  `src/cases/`. The case envelope and what an answer is worth: `case.ts`. The map-file and
+  gate-file shapes: `files.ts`; reading an export, the map, the sealed split: `read.ts`, `map.ts`,
+  `split.ts`; the gate-file compiler and its validator: `gatefile.ts`, `validate.ts`; the shadow
+  runner and the lock: `run.ts`, `lock.ts`; `init`'s profiler and the JSON Schemas: `profile.ts`,
+  `schema.ts`; the referee: `referee.ts`; Claude Code transcripts as cases:
+  `sources/claude-code.ts`. Commands: `src/cli/{init,ingest,validate,shadow,freeze,status,
+  referee,schema,guide}.ts`. The tags the evidence code reads (`origin:history`, `split:`,
+  `selection:`, `of:`): `src/ledger/origin.ts`. Example export, map, gates, simulated judge and
+  walkthrough: `examples/cases/`. The agent guide the package ships: `skills/ratchet-onboard/`.
+- Grades: `measured > backtested > estimated > borrowed > none` (`src/ledger/evidence.ts`).
+  `report`, `check` and `trail` read a frozen gate's own plan through `--dir` or `--lock`.
 - Label history and label rules (`latest`, `confirm-wrong`; only acceptance reads the rule):
   `labelHistory` in `src/ledger/ledger.ts`, `src/ledger/labels.ts`; the adjudication queue is
   `ratchet review --adjudicate` (`src/cli/review.ts`).

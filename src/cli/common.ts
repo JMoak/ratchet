@@ -1,16 +1,29 @@
-import { stat } from "node:fs/promises";
-import { type ActBar, fitActBar, type GateEvidence, gateEvidence } from "../ledger/bars.ts";
+import { readFile, stat } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { type ResolvedPlan, resolvePlan } from "../acceptance.ts";
+import { compileGateFile } from "../cases/gatefile.ts";
+import { parseLock } from "../cases/lock.ts";
+import {
+  type ActBar,
+  fitActBar,
+  type GateEvidence,
+  type GateEvidenceOptions,
+  gateEvidence,
+} from "../ledger/bars.ts";
 import type { BorrowedVia, EvidenceGrade } from "../ledger/evidence.ts";
 import {
   type DecisionRecord,
+  hashQuestion,
   JsonlLedger,
   type LedgerHealth,
   settledWithoutAnswer,
 } from "../ledger/ledger.ts";
 import type { CalibrationProfile } from "../ledger/profile.ts";
 import type { TrustRegistry } from "../ledger/sources.ts";
+import { hashPolicy } from "../policy.ts";
 import type { Action } from "../types.ts";
-import { CliError } from "./args.ts";
+import { CliError, ledgerPath, numberFlag, type Parsed } from "./args.ts";
+import { optionalWorkdirPath, WORKDIR_FILES, workdirFlags } from "./workdir.ts";
 
 /** What every command returns, so tests can run commands without spawning a process. */
 export interface CommandResult {
@@ -42,6 +55,96 @@ export async function runCommand(
 // ---------------------------------------------------------------------------
 // Reading the ledger
 // ---------------------------------------------------------------------------
+
+export const EVIDENCE_FLAGS = workdirFlags("ledger", "lock");
+
+/** The optional lock supplies one gate and its actual plan to every ledger reader. */
+export interface EvidenceInput extends Pick<GateEvidenceOptions, "configuration" | "checkpoint"> {
+  readonly path: string;
+  readonly gate?: string;
+  readonly target?: number;
+  readonly plan?: ResolvedPlan;
+  readonly model?: string;
+}
+
+/**
+ * A positional ledger stays a ledger-only read. A directory can be read before freeze too,
+ * but an explicitly named lock, or one present and unreadable, must never silently fall
+ * back to a weaker target-only plan.
+ */
+export async function evidenceInput(
+  p: Parsed,
+  command: "report" | "check" | "trail",
+): Promise<EvidenceInput> {
+  const file = optionalWorkdirPath(p, "lock");
+  if (p.positionals.length && p.values.has("ledger")) {
+    throw new CliError("give the ledger either as <ledger> or --ledger, not both", command);
+  }
+  const path = p.positionals.length
+    ? ledgerPath(p, command)
+    : (optionalWorkdirPath(p, "ledger") ??
+      (file ? join(dirname(file), WORKDIR_FILES.ledger) : ledgerPath(p, command)));
+  const flag = command === "check" ? "promise" : "target";
+  const target = numberFlag(p, flag, { min: 0, max: 1, above: true }, command);
+  const gate = p.values.get("gate");
+  const model = p.values.get("model");
+  const plain = {
+    path,
+    ...(gate !== undefined ? { gate } : {}),
+    ...(target !== undefined ? { target } : {}),
+    ...(model !== undefined ? { model } : {}),
+  };
+  if (!file) return plain;
+  let text: string;
+  try {
+    text = await readFile(file, "utf8");
+  } catch (e) {
+    if (!p.values.has("lock") && (e as NodeJS.ErrnoException).code === "ENOENT") return plain;
+    throw new CliError(`gate lock not found or unreadable: ${file}`, command);
+  }
+  try {
+    const lock = parseLock(text);
+    const { pin } = lock;
+    const compiled = compileGateFile(lock.gate, pin === undefined ? {} : { pin });
+    const plan = resolvePlan(compiled.plan);
+    if (gate !== undefined && gate !== lock.gate.id)
+      throw new CliError(`--gate conflicts with locked gate "${lock.gate.id}"`, command);
+    if (target !== undefined && target !== plan.target)
+      throw new CliError(`--${flag} conflicts with locked promise ${plan.target}`, command);
+    if (model !== undefined && pin !== undefined && model !== pin)
+      throw new CliError(`--model conflicts with locked pin "${pin}"`, command);
+    // A source remapped on the command line could certify a sample Rollout cannot read.
+    if (p.lists.has("trust"))
+      throw new CliError("--trust cannot override the frozen gate's label sources", command);
+    return {
+      ...plain,
+      gate: lock.gate.id,
+      configuration: {
+        evidenceVersion: compiled.evidenceVersion,
+        questionHash: hashQuestion(compiled.file.question),
+        policyHash: hashPolicy(compiled.file.policy),
+      },
+      checkpoint: lock.checkpoint,
+      target: plan.target,
+      plan,
+      ...(pin !== undefined ? { model: pin } : {}),
+    };
+  } catch (e) {
+    if (e instanceof CliError) throw e;
+    throw new CliError(
+      `invalid gate lock ${file}: ${e instanceof Error ? e.message : String(e)}`,
+      command,
+    );
+  }
+}
+
+/** Make the lock's effective levers visible even when no exact grade has been earned. */
+export function describePlan(plan: ResolvedPlan, model?: string): string {
+  const group = plan.group
+    ? `, at most ${plan.group.maxPerGroup} per group (tag prefix "${plan.group.tagPrefix}")`
+    : "";
+  return `Plan for ${pct(plan.target)}: ${plan.sampleSize} acts at ${pct(plan.confidence)} confidence, ${plan.maxErrors} errors allowed${group}, labels ${plan.sources.join(", ")} under ${plan.adjudication ?? "latest"}, model ${model ?? "unpinned"}`;
+}
 
 /**
  * Fields that differ between ledger versions (gate ids, request ids, battery flags) are read
@@ -253,7 +356,10 @@ export function findGate(groups: readonly GateGroup[], key: string, command: str
  * The levers a gate's bar and grade are read with on the command line. Unset levers take
  * `REPORT_DEFAULTS`, the defaults `Gate.report()` and `Engine.report()` use.
  */
-export interface GroupGradeOptions {
+export interface GroupGradeOptions
+  extends Pick<GateEvidenceOptions, "configuration" | "checkpoint" | "gateHistory"> {
+  readonly plan?: ResolvedPlan;
+  readonly exact?: { readonly group?: { readonly tagPrefix: string } };
   /** The promise: what acting above the bar must deliver, and what a planned sample is read against. */
   readonly target?: number;
   /** Labelled unselected rows of the current configuration an estimated grade needs. */
@@ -275,8 +381,8 @@ export interface GroupGradeOptions {
  * A gate's act bar and grade as every command reads them (`gateEvidence`, the reader the
  * engine's reports use too), from the gate's whole history in ledger order: the bar and an
  * estimate read only the current configuration's rows; measured when the first acts of its
- * current shadow phase reached `target` (exact 95% bound, no wrong act), else estimated,
- * borrowed or none. A battery member's rows are features of its battery's decision, and no
+ * current shadow phase reached the plan's target, else backtested on sealed history,
+ * estimated, borrowed or none. A battery member's rows are features of its battery's decision, and no
  * finite sample bounds a promise of 1, so neither is ever measured; nor does a member borrow,
  * since a profile describes a gate's decisions.
  */
@@ -293,6 +399,11 @@ export function groupEvidence(
     },
     trust,
     measurable: group.memberOf === undefined,
+    ...(opts.plan !== undefined ? { plan: opts.plan } : {}),
+    ...(opts.configuration !== undefined ? { configuration: opts.configuration } : {}),
+    ...(opts.checkpoint !== undefined ? { checkpoint: opts.checkpoint } : {}),
+    ...(opts.gateHistory !== undefined ? { gateHistory: opts.gateHistory } : {}),
+    ...(opts.exact !== undefined ? { exact: opts.exact } : {}),
     ...(opts.model !== undefined ? { model: opts.model, pin: opts.model } : {}),
     ...(opts.borrowed !== undefined ? { borrowed: opts.borrowed } : {}),
     ...(opts.profiles !== undefined ? { profiles: opts.profiles } : {}),

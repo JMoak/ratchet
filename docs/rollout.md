@@ -22,13 +22,15 @@ model pin, and the decision to enforce.
 | `promisedAccuracy` | required | Accuracy promised on acts, in (0, 1). |
 | `confidence` | 0.95 | One-sided confidence of the exact lower bound. |
 | `maxErrors` | 0 | Wrong acts the sample may hold and still pass. |
+| `sources` | blind, census and unsourced | Which classes of label the plan admits. A gate file defaults to blind and census. |
 | `group` | none | `{ tagPrefix, maxPerGroup }`: rows sharing a tag with this prefix are one group, contributing at most `maxPerGroup` acts. |
 | `adjudication` | `latest` | How an act's labels are read: its latest label, or under `confirm-wrong` one vote per reviewer, a "wrong" counting only once confirmed ([below](#label-noise-and-confirm-wrong)). |
 
 The sample size follows from these (`requiredActs`): 149 acts for 98% with no errors allowed,
 236 with one, 313 with two; 59 for 95%; 299 for 99%. An act is a decision row the policy would
 have acted on and an oracle actually answered. Failed-open rows and rows a floor or bypass
-settled are not acts. A battery contributes its combined row.
+settled are not acts. A battery contributes its combined row. Imported history and cases whose
+selection is targeted or unknown never fill a planned slot, even if the gate would have acted.
 
 - **Fixed before labels.** The sample is the first eligible acts in ledger order. Which rows
   are in it never depends on a label, so labelling only the easy ones or stopping on a good run
@@ -75,9 +77,10 @@ tie-break (`awaitingAdjudication`).
 Neither decides anything. The planned test alone promotes, once, at its planned size. An early
 wrong label does not reject the configuration: reviewer error is the size of the error budget (a
 blind relabel disagreed on 4 of 157 labels), so the sample completes and a disputed label can be
-adjudicated first ([Label noise and `confirm-wrong`](#label-noise-and-confirm-wrong)). Before the first `evaluate()` there is no phase, and `progress()` says so. It
-does not run the search for an earlier failed sample that the next evaluation runs, so a shadow
-readout can look healthy for a configuration that evaluation rejects.
+adjudicated first ([Label noise and `confirm-wrong`](#label-noise-and-confirm-wrong)).
+Before the first `evaluate()` there is no phase, and `progress()` says so. It does not run
+the search for an earlier failed sample that the next evaluation runs, so a shadow readout
+can look healthy for a configuration that evaluation rejects.
 
 ## Label noise and `confirm-wrong`
 
@@ -128,12 +131,13 @@ The effective false-"wrong" rate falls from 1.25% to 0.031%. Two caveats:
   seeded known errors measure misses.
 
 Sources without a name (`review:blind`, `keywork:person`) are one reviewer each, so name
-reviewers. Only the acceptance test reads the rule. Demotion is unchanged: an audit's latest
-label is read under every demotion rule, the cautious direction, and whether demotion should
-wait for confirmation was decided on 2026-11-12: it does not. A rollout's shadow grade reads
-labels as the plan does, so it agrees with the test beside it; its enforce grade reads the
-latest label, as demotion does. Reports and `check` take no plan, so the measured grade they
-print still reads the latest label ([roadmap](roadmap.md)).
+reviewers. The decision on 2026-11-12 was to let demotion act on the latest audit label
+without waiting for confirmation. A rollout's shadow grade reads labels as the plan does,
+so it agrees with the test beside it. Its enforce grade reads the latest label, as demotion
+does. With [a lock](cli.md#reading-a-frozen-gate), `report`, `check`
+and `trail` read the frozen plan's rule for the planned test, the historical backtest and the
+estimate. The fitted bar and the window's accuracy and calibration still read the latest label.
+A ledger alone supplies no adjudication rule.
 
 ## Fitting a bar the test will accept
 
@@ -191,19 +195,20 @@ Every `RolloutStatus` carries `grade`, the kind of evidence the current phase su
 (`gradeOf` in `src/ledger/evidence.ts`, rendered the same way by `ratchet report`, `check` and
 `trail`; see [the CLI's evidence grades](cli.md#evidence-grades)):
 
-| grade | in a status | promotes |
+| grade | what it rests on | promotes |
 | --- | --- | --- |
 | `measured` | the planned sample was accepted: its exact lower bound, errors, sample size, labels by trust class, and the date of the label that completed the sample | yes, and nothing else does |
+| `backtested` | the same test passed on a sealed historical holdout, read once. The file commands can show it beside the controller's prospective progress | no, shadow only |
 | `estimated` | at least 30 labelled shadow rows (or, in enforce, blind audits) of trusted sources: accuracy and a 95% Wilson interval | no |
 | `borrowed` | evidence that is not this gate's labels | no; a rollout never builds one |
 | `none` | too few rows, with the reason; every phase starts here | no |
 
 Promotion is decided by the grade, not by reading the acceptance status: the controller's one
 way into enforce takes the measured variant of the grade (`MeasuredGrade`) and nothing wider, so
-promoting on an estimated, borrowed or absent grade is a compile error, and it refuses any other
-variant at run time, for a caller that casts past the type. There is no override flag and no
-provisional mode. An estimate is looked at again with every new label, so its nominal 95% is
-not its real coverage; that is exactly the optional stopping the planned test exists to avoid.
+passing any other grade is a compile error. It also checks the kind at run time. There is
+no override flag and no provisional mode. An estimate is read again with every new label,
+so its nominal 95% is not its real coverage. This is the optional stopping the planned test
+exists to avoid.
 A shadow gate whose estimate looks excellent while its planned acts await labels holds shadow,
 with `acceptance.status` `awaiting-labels` and `grade.kind` `estimated`.
 
@@ -215,6 +220,34 @@ In enforce the grade reads the phase's blind audits: it can say an enforcing gat
 `none` or `estimated` (and the audits can demote it), but it never re-promotes anything. The
 grade adds a field to the status only: checkpoints, plan hashes and the controller's reason
 strings are unchanged.
+
+## Starting from an export
+
+The [onboarding path](onboarding.md) uses the same controller. At a terminal,
+[`freeze`](cli.md#freeze) asks a person to approve the gate and its bar. It initializes
+`Rollout` against the existing ledger and saves the checkpoint in `gate.lock.json` with the
+approved gate, the freeze time and the recorded model pin, when there is one. The checkpoint
+marks a position in the ledger. The freeze time separates decisions the source system had
+already faced from those still to come.
+
+A weekly export can put a month-old decision **after** that position. Replay marks history
+`origin:history`, including undated cases. Development history can fit a bar. The sealed
+holdout can earn [`backtested`](design/evidence-grades.md#one-look-at-history). Neither
+fills even one planned slot. The ledger cannot establish what the author saw while choosing
+the rubric, and the promise is about the traffic the fixed gate will face. Only an eligible act
+on a decision faced at or after `frozenAt` can count in the prospective sample.
+
+With the matching lock, [`shadow --live`](cli.md#shadow) records decisions in shadow, evaluates
+the controller over that ledger and saves the new checkpoint in the lock. It does this even
+when [`review --planned`](cli.md#review) supplied the last missing label and there is nothing
+left to ask. A dry run and `status` leave the lock alone. A pass here executes no action.
+
+For the [handoff to the application](onboarding.md#step-by-step), parse the saved lock with
+`parseLock` and call `gateFromLock(engine, lock)` over **the same ledger**. It returns the
+gate and the projection used in replay. Start in shadow, call `await gate.rollout.evaluate()`
+before serving traffic and use `gate.ask(project(input))` with the mapped inputs. Enforce
+resumes only after the controller verifies its evidence. Set an audit rate so the gate can
+be demoted, and persist subsequent checkpoints as [below](#checkpoints-and-restart).
 
 ## Starting from a borrowed bar
 
@@ -443,8 +476,9 @@ may span gate ids, but unrelated policies and rubrics are excluded. Gate-level u
 ## Checkpoints and restart
 
 `checkpoint()` returns `{ format: 3, scopeHash, mode, afterId, rejected }`, plus
-`accepted: { from, sample }` on an enforce checkpoint, or `undefined` before initialization or
-while configuration is invalid. `accepted` is the planned sample that promoted the gate: the
+`accepted: { from, sample }` on an enforce checkpoint or an optional `emptyAnchor` for a
+phase begun on an empty target. It returns `undefined` before initialization or while
+configuration is invalid. `accepted` is the planned sample that promoted the gate: the
 ids of its acts, and `from`, the row its phase began after (`null`: the target's first row);
 the phase ends at `afterId`. Save the latest returned checkpoint after each evaluation that
 changes it. Start the application in shadow, restore the checkpoint through the constructor
@@ -463,9 +497,9 @@ possible phase start. A controller that lost its checkpoint after a rejection th
 the configuration rejected on its next test instead of promoting on a luckier sample.
 
 The cost is conservative, and deliberate:
-- Labelled shadow rows of the same configuration written before the controller was initialized
-  count too, so a planned-size stretch of them with a wrong act keeps the configuration
-  rejected.
+- Eligible shadow acts of the same configuration written before the controller was initialized
+  count too (imported history never does). A planned-size stretch of them with more wrong acts
+  than the plan permits keeps the configuration rejected.
 - Acts collected while the planned sample awaited its last labels count too. If one of them is
   labelled wrong and completes a failed window, the gate does not promote even though its
   planned sample passed. A label that arrives later on such an act can also make an honest
@@ -484,16 +518,30 @@ does not. (Before e2e V1, older enforce checkpoints were honoured unverified, so
 checkpoint as format 2 restored a rejected configuration.)
 
 An incompatible scope, malformed checkpoint, missing/foreign anchor, or mode change outside an
-initialized controller starts a fresh shadow phase with a human-readable reason. A null anchor
-can be restored only while the target ledger is still empty: in nonempty history it cannot
-prove a boundary, so validation starts again. Label updates do not move the anchor. Custom
-ledgers must preserve stable decision insertion order across reads, labels and reloads.
+initialized controller starts a fresh shadow phase with a human-readable reason. Label updates
+do not move the anchor. Custom ledgers must preserve decision insertion order across reads,
+labels and reloads.
 
-Checkpoints are trusted application state, not signed evidence or a tamper-proof journal.
-Ratchet does not save them, coordinate processes, detect a deliberately rolled-back checkpoint,
-or recover an unsaved mode transition after a crash. A controller started without its
-checkpoint begins a new phase, though a configuration whose planned sample failed on the ledger
-stays rejected (above). Do not run multiple controllers for one target. Calls on one controller are
+**A rollout initialized on an empty target resumes its planned sample only when the first target row proves that it was appended under the saved configuration and boundary.**
+
+When there is no last id to save, `afterId` is null. On an empty target `evaluate()` reserves
+a stamp on the ledger writer and saves its nonce as `emptyAnchor`. The first matching append,
+even a review or a refusal, carries a witness in `detail.rolloutStarts` tying that nonce and
+scope to the row id. A row's time comes from the oracle and cannot prove append order. Restore
+checks the first row, never a later one that happens to match.
+
+`MemoryLedger` and `JsonlLedger` implement the optional
+[`Ledger.stampFirstAppend`](architecture.md#rollout) capability. Use the same writer to
+initialize and collect. Without the capability, or if another writer got there first and the
+witness is missing, a restart with a now nonempty target starts fresh in shadow after the rows
+already present. An empty target can still be initialized, and a saved row id still works as
+before. An older reader that rejects the new checkpoint key also starts fresh in shadow.
+
+Checkpoints are trusted application state. The file commands save them in the lock. In an
+application the caller saves them. The controller cannot detect a deliberately rolled-back
+checkpoint or recover an unsaved mode transition after a crash. Without its checkpoint it
+begins a new phase, though a configuration whose planned sample failed on the ledger stays
+rejected (above). Do not run multiple controllers for one target. Calls on one controller are
 serialized.
 
 The red team measured both edges of this (e2e T4). Six kinds of damaged or stale checkpoint (a
