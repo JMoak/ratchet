@@ -7,6 +7,13 @@ policy, strategy, state builder or model pin) is called out so you know when to 
 
 ## Unreleased
 
+### Keywork decision imports
+
+Count decisions by an outside program separately and reject inconsistent attribution.
+Recognize human answers to `outside` and `always` asks. Count exact repeats once and exclude
+conflicting versions of a call across the input files. Preview, replay and pace now use the
+same eligible answers. Existing labels, the gate and its rubric are unchanged.
+
 ### Added: onboarding from decisions already made
 
 A path from an export of past decisions to a gate that may act, with no application code until

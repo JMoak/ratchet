@@ -22,7 +22,7 @@ import { JsonlLedger } from "../../src/ledger/ledger.ts";
 import { jev, jevViaOpenRouter } from "../../src/oracles/systemone.ts";
 import type { Oracle } from "../../src/types.ts";
 import { keyworkGateSpec } from "./gate.ts";
-import { type AnswerWindow, ingestDecisions, withinWindow } from "./ingest.ts";
+import { type AnswerWindow, ingestDecisions, selectDecisions } from "./ingest.ts";
 import { currentPhase, PHASE_LEDGERS, type Phase, phaseSpec } from "./phase.ts";
 import { parseToolDecisions, type ToolDecision } from "./record.ts";
 import { keyworkReport } from "./report.ts";
@@ -92,7 +92,7 @@ async function readExports(paths: readonly string[]): Promise<ToolDecision[]> {
     for (const { line, reason } of parsed.rejected) {
       console.error(`${path}:${line}: rejected: ${reason}`);
     }
-    decisions.push(...parsed.decisions);
+    for (const decision of parsed.decisions) decisions.push(decision);
   }
   return decisions;
 }
@@ -114,10 +114,6 @@ const phase: Phase = args.smoke ? "smoke" : currentPhase();
 const spec = phaseSpec(phase);
 const ledgerPath = ledgerFor(phase, args.ledger);
 const decisions = await readExports(args.exports);
-const people = decisions.filter((d) => d.answer.by === "person");
-const chosen = people
-  .filter((d) => withinWindow(d, spec.window))
-  .sort((a, b) => Date.parse(a.answer.at) - Date.parse(b.answer.at));
 if (args.live) await mkdir(dirname(ledgerPath), { recursive: true });
 const engine = new Engine({
   oracle: args.live ? liveOracle() : unused,
@@ -129,19 +125,27 @@ const engine = new Engine({
 });
 const gate = engine.gate(keyworkGateSpec());
 
+const result = args.live
+  ? await ingestDecisions(engine, gate, decisions, spec.window)
+  : selectDecisions(decisions, spec.window);
+const { duplicateRows, conflictingRows } = result;
+if (duplicateRows || conflictingRows) {
+  console.error(
+    `Ignored ${duplicateRows} duplicate rows. Excluded ${conflictingRows} conflicting rows.`,
+  );
+}
 console.log(
-  `${decisions.length} decisions read; ${people.length} answered by a person; ${chosen.length} ` +
-    `in the ${phase} phase (${describeWindow(spec.window)}).`,
+  `${decisions.length - duplicateRows - conflictingRows} distinct decisions. ` +
+    `${result.population} eligible in the ${phase} phase (${describeWindow(spec.window)}).`,
 );
-if (!args.live) {
-  const first = chosen[0];
+if ("eligible" in result) {
+  const first = result.eligible[0];
   if (first !== undefined) {
-    console.log("\nDry run. This is the exact text the gate would send for the earliest answer:\n");
+    console.log("\nDry run. The earliest eligible answer has this gate input.\n");
     console.log(toolCallState(first).text);
   }
   console.log("\nNothing was sent or written. Add --live to ask Jev in shadow.\n");
 } else {
-  const result = await ingestDecisions(engine, gate, decisions, spec.window);
   console.log(
     `Asked ${result.asked}; ${result.already} were already in the ledger; ` +
       `${result.outsideWindow} in other phases; ${result.steering} denied for the moment, not the call; skipped ` +
