@@ -6,6 +6,7 @@ import {
   type Ledger,
   labelHistory,
   type Outcome,
+  settledWithoutAnswer,
 } from "../ledger/ledger.ts";
 import {
   caseTag,
@@ -14,6 +15,8 @@ import {
   groupTag,
   HISTORY_TAG,
   HOLDOUT_TAG,
+  isHistory,
+  isHoldout,
   SELECTION_TARGETED_TAG,
   SELECTION_UNKNOWN_TAG,
 } from "../ledger/origin.ts";
@@ -43,6 +46,8 @@ type ReplayInput = {
   readonly cases: readonly Case[];
   /** Cap new gate requests across both stages. Repairs cost no requests. */
   readonly limit?: number;
+  /** After restoring the provider, try the next unused case under the same exact pin. */
+  readonly resumePin?: boolean;
 } & (
   | { readonly gate: GateFile; readonly lock?: never }
   | { readonly lock: GateLock; readonly gate?: GateFile }
@@ -64,6 +69,8 @@ export interface StageCounts {
   invalidTruths: number;
   floored: number;
   failedOpen: number;
+  /** Included in asked or already, but unusable under this lock. */
+  excludedByPin?: number;
   cost: number;
 }
 
@@ -72,8 +79,18 @@ export interface ShadowResult {
   readonly skippedHistory: number;
   readonly stoppedAtBudget: boolean;
   readonly stoppedAtLimit: boolean;
+  readonly pinMismatch?: PinMismatch;
   readonly rollout?: RolloutStatus;
   readonly checkpoint?: RolloutCheckpoint;
+}
+
+export interface PinMismatch {
+  readonly expected: string;
+  /** Null when an answered request did not identify its model. */
+  readonly recorded: string | null;
+  readonly stage: "holdout" | "prospective";
+  /** Still to ask, including retryable failures and cases beyond the request limit. */
+  readonly remaining: { readonly holdout: number; readonly prospective: number };
 }
 
 const counts = (): StageCounts => ({
@@ -180,6 +197,36 @@ interface Request {
   readonly answers: readonly CaseAnswer[];
 }
 
+type Drift = Omit<PinMismatch, "remaining">;
+
+function changedPin(
+  pin: string | undefined,
+  recorded: string | undefined,
+  stage: CaseStage,
+): Drift | undefined {
+  if (stage === "development" || pin === undefined || recorded === pin) return undefined;
+  const id = typeof recorded === "string" && recorded.trim() ? recorded : null;
+  return { expected: pin, recorded: id, stage };
+}
+
+/** A paid answer can survive a crash before the checkpoint rewrite. Only a later
+ * answer from the pinned model clears the pause, never a floor or a failed request. */
+function lastDrift(rows: readonly DecisionRecord[], pin: string | undefined): Drift | undefined {
+  if (pin === undefined) return undefined;
+  const last = rows.findLast((r) => !settledWithoutAnswer(r) && (!isHistory(r) || isHoldout(r)));
+  return last && changedPin(pin, last.model, isHoldout(last) ? "holdout" : "prospective");
+}
+
+function pause(
+  drift: Drift | undefined,
+  stages: ShadowResult["stages"],
+): Pick<ShadowResult, "pinMismatch"> {
+  if (!drift) return {};
+  const pending = (s: StageCounts) => s.cases - s.already - s.repaired - s.asked + s.failedOpen;
+  const remaining = { holdout: pending(stages.holdout), prospective: pending(stages.prospective) };
+  return { pinMismatch: { ...drift, remaining } };
+}
+
 function projectCase(compiled: CompiledGate, c: Case, stage: CaseStage) {
   try {
     return compiled.project(c.snapshot.input);
@@ -220,8 +267,14 @@ async function schedule(options: ReplayInput) {
       groups.prospective.push(c);
     else groups.development.push(c);
   }
+  const rows = replayRows(compiled, await options.ledger.all());
+  const drift = lastDrift(rows, lock?.pin);
+  if (options.resumePin && !drift) {
+    throw new CaseError("Resuming a model pin needs a frozen replay paused by a model change.");
+  }
+  const paused = drift !== undefined && !options.resumePin;
   const existing = new Map<string, DecisionRecord>();
-  for (const row of replayRows(compiled, await options.ledger.all())) {
+  for (const row of rows) {
     const tag = caseTagOf(row);
     if (tag && !existing.has(tag)) existing.set(tag, row);
   }
@@ -244,25 +297,31 @@ async function schedule(options: ReplayInput) {
         c.answers.filter((a) => truthFits(compiled.file.question, a.truth)),
       );
       if (row) {
-        const add = missing(row, answers);
+        const offPin = !settledWithoutAnswer(row) && changedPin(lock?.pin, row.model, stage);
+        if (offPin) stats.excludedByPin = (stats.excludedByPin ?? 0) + 1;
+        const add = offPin ? [] : missing(row, answers);
         if (add.length) repairs.push({ stage, id: row.id, add });
         else if (repairOnly) continue;
         else stats.already++;
-      } else if (requests.length < limit) requests.push({ c, stage, answers });
-      else stoppedAtLimit = true;
+      } else if (!paused) {
+        if (requests.length < limit) requests.push({ c, stage, answers });
+        else stoppedAtLimit = true;
+      }
       stats.cases++;
       stats.invalidTruths += c.answers.length - answers.length;
     }
   }
-  return { compiled, stages, skippedHistory, requests, repairs, stoppedAtLimit };
+  return { compiled, stages, skippedHistory, requests, repairs, stoppedAtLimit, drift };
 }
 
 /** No oracle, controller or writer is constructed to count what remains. */
 export async function previewCases(options: ReplayInput) {
-  const { stages, skippedHistory, requests, repairs, stoppedAtLimit } = await schedule(options);
-  for (const { stage } of requests) stages[stage].asked++;
+  const { stages, skippedHistory, requests, repairs, stoppedAtLimit, drift } =
+    await schedule(options);
   for (const { stage } of repairs) stages[stage].repaired++;
-  return { stages, skippedHistory, stoppedAtLimit };
+  const paused = pause(drift, stages);
+  for (const { stage } of requests) stages[stage].asked++;
+  return { stages, skippedHistory, stoppedAtLimit, ...paused };
 }
 
 async function attach(engine: Engine, stats: StageCounts, id: string, add: Attachment[]) {
@@ -278,8 +337,8 @@ async function attach(engine: Engine, stats: StageCounts, id: string, add: Attac
  * empty target can witness the first append, including one followed by a crash. */
 export async function shadowCases(options: ShadowOptions): Promise<ShadowResult> {
   const { ledger, oracle, lock, dailyBudgetUsd = DEFAULT_DAILY_BUDGET_USD } = options;
-  const { compiled, stages, skippedHistory, requests, repairs, stoppedAtLimit } =
-    await schedule(options);
+  const plan = await schedule(options);
+  const { compiled, stages, skippedHistory, requests, repairs, stoppedAtLimit } = plan;
   if (placeholders(compiled.file).length)
     throw new CaseError("Replace gate placeholders before replay.");
   const engine = new Engine({
@@ -303,6 +362,7 @@ export async function shadowCases(options: ShadowOptions): Promise<ShadowResult>
   }
   const initial = await controller?.evaluate();
   let stoppedAtBudget = false;
+  let drift = plan.drift;
   for (const { c, stage, answers } of requests) {
     if (engine.overBudget) {
       stoppedAtBudget = true;
@@ -323,17 +383,32 @@ export async function shadowCases(options: ShadowOptions): Promise<ShadowResult>
     stats.asked++;
     if (decision.failedOpen) {
       stats.failedOpen++;
+      if (drift) break;
       continue;
     }
     if (decision.strategy === "floored") stats.floored++;
+    else {
+      drift = changedPin(lock?.pin, decision.model, stage);
+      if (drift) {
+        stats.excludedByPin = (stats.excludedByPin ?? 0) + 1;
+        break;
+      }
+    }
     await attach(engine, stats, recordId, labels(decision, answers));
   }
-  const result = { stages, skippedHistory, stoppedAtBudget, stoppedAtLimit };
+  const result = {
+    stages,
+    skippedHistory,
+    stoppedAtBudget,
+    stoppedAtLimit,
+    ...pause(drift, stages),
+  };
   if (!controller || !initial) return result;
   // A repair alone may have completed the plan. Keep that verdict in the report instead
   // of replacing it with the first (empty) read of the new phase.
   const final = requests.length ? await controller.evaluate() : initial;
   const rollout =
+    !drift &&
     initial.mode === final.mode &&
     (initial.acceptance?.status === "accepted" || initial.acceptance?.status === "rejected")
       ? initial

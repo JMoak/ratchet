@@ -107,6 +107,10 @@ existing ledger, because each reads a tag or a field no existing row carries.
   figures and in spend.
 - The CLI's top-level help is organised around its two jobs, onboarding a decision and reading a
   ledger.
+- Frozen `shadow` replay pauses at the first answer with a changed or missing model ID under
+  a pin. The ledger keeps its cost. The runner skips its labels and leaves the remaining cases
+  untouched across restarts. `status` shows how to restore the model and continue with
+  `--resume-pin` under the original lock **(evidence)**.
 
 ### Added: minimal recipe forge
 

@@ -67,6 +67,10 @@ Still open, the owner's to make:
 - The two choices recorded under the foundations review (the default demotion rule; which
   promise the product makes) are unchanged.
 
+**2026-12-31.** [Frozen replay](cli.md#when-the-recorded-model-changes) now pauses on the
+first answer with a changed or missing model ID under a pin. The ledger preserves the pause
+across restarts. A person can restore the model and resume on unused cases.
+
 Next, in the order the evidence suggests:
 
 1. **One live run on real data.** Everything above is tested against deterministic and simulated
@@ -79,9 +83,8 @@ Next, in the order the evidence suggests:
    found is where a stronger model actually buys accuracy.
 4. **More sources**: pull-request reviews through `gh` (the survey's next-ranked source), and
    the score exports of evaluation platforms, which already say who gave each label.
-5. **Smaller items**: stop a frozen replay at the first answer from a model other than the pin;
-   read large case files as streams; a targeted-row count in the SDK's report; an MCP surface
-   once there is a host without a shell to serve.
+5. **Smaller items** include reading large case files as streams, a targeted-row count in the
+   SDK's report and an MCP surface once there is a host without a shell to serve.
 
 ## Applied decision packs (2026-11-17)
 

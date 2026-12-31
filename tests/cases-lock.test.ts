@@ -37,15 +37,15 @@ const named = (model: string): Oracle => ({
   decide: async (s, qs) => (await rules.decide(s, qs)).map((d) => ({ ...d, model })),
 });
 const oracle = named(pin);
-async function initial(ledger: MemoryLedger): Promise<GateLock> {
-  const compiled = compileGateFile(file, { pin });
+async function initial(ledger: MemoryLedger, approved = file): Promise<GateLock> {
+  const compiled = compileGateFile(approved, { pin });
   const gate = new Engine({ oracle, ledger }).gate(compiled.spec);
   await gate.rollout.evaluate();
   const checkpoint = gate.rollout.checkpoint();
   if (!checkpoint) throw new Error("no checkpoint");
   return {
     schema: LOCK_SCHEMA,
-    gate: file,
+    gate: approved,
     evidenceVersion: compiled.evidenceVersion,
     frozenAt,
     pin,
@@ -254,17 +254,82 @@ it("reserves the first append even when interrupted, promotes on five groups and
   expect((await elsewhere.gate.rollout.evaluate()).mode).toBe("shadow");
 });
 
-it("detects provider drift, even though the requested alias did not change", async () => {
+it("stops on the first changed pin and keeps the pause through a lost checkpoint and a failed retry", async () => {
   const ledger = new MemoryLedger();
   const lock = await initial(ledger);
-  const result = await shadowCases({
-    ledger,
-    lock,
-    oracle: named("vendor/alias-20261001"),
-    cases: Array.from({ length: 5 }, (_, i) => example(String(i))),
+  const cases = Array.from({ length: 9 }, (_, i) => example(String(i)));
+  const input = { ledger, lock, oracle, cases };
+  await shadowCases({ ...input, limit: 2 });
+  const recorded = "vendor/alias-20261001";
+  const changed = named(recorded);
+  const paid: Oracle = {
+    id: oracle.id,
+    decide: async (s, qs) => (await changed.decide(s, qs)).map((d) => ({ ...d, cost: 0.01 })),
+  };
+  const stopped = await shadowCases({ ...input, oracle: paid, limit: 3 });
+  expect(stopped).toMatchObject({
+    pinMismatch: {
+      expected: pin,
+      recorded,
+      stage: "prospective",
+      remaining: { holdout: 0, prospective: 6 },
+    },
+    stages: { prospective: { asked: 1, already: 2, cost: 0.01, labels: { census: 0 } } },
+    rollout: { mode: "shadow", reason: expect.stringContaining("pinned model") },
   });
-  expect(result.rollout).toMatchObject({
-    mode: "shadow",
-    reason: expect.stringContaining("pinned model"),
+
+  const paused = await shadowCases(input);
+  expect(paused.stages.prospective).toMatchObject({ asked: 0, repaired: 0 });
+  expect(paused.pinMismatch).toEqual(stopped.pinMismatch);
+  expect(await ledger.all()).toHaveLength(3);
+  const capped = await shadowCases({ ...input, dailyBudgetUsd: 0.01, resumePin: true });
+  expect(capped.stoppedAtBudget).toBe(true);
+  expect(capped.stages.prospective.asked).toBe(0);
+  expect(capped.pinMismatch).toEqual(stopped.pinMismatch);
+  const again = await shadowCases({ ...input, oracle: paid, resumePin: true });
+  expect(again.stages.prospective).toMatchObject({ asked: 1, cost: 0.01 });
+  expect(again.pinMismatch?.remaining.prospective).toBe(5);
+  const failed = await shadowCases({ ...input, oracle: new RuleOracle([]), resumePin: true });
+  expect(failed.stages.prospective).toMatchObject({ asked: 1, failedOpen: 1 });
+  expect(failed.pinMismatch).toEqual(again.pinMismatch);
+  expect((await shadowCases(input)).stages.prospective.asked).toBe(0);
+
+  const resumed = await shadowCases({ ...input, resumePin: true, limit: 4 });
+  expect(resumed.pinMismatch).toBeUndefined();
+  expect(resumed.rollout?.acceptance).toMatchObject({ status: "collecting", acts: 4 });
+  if (!resumed.checkpoint) throw new Error("no checkpoint");
+  const restored = parseLock(serializeLock({ ...lock, checkpoint: resumed.checkpoint }));
+  const done = await shadowCases({ ...input, lock: restored });
+  expect(done.rollout?.acceptance?.status).toBe("accepted");
+  const rows = (await ledger.all()).filter((r) => !r.failedOpen);
+  expect(rows).toHaveLength(cases.length);
+  expect(new Set(rows.map(caseTagOf)).size).toBe(cases.length);
+  expect(rows.filter((r) => r.model === recorded).map((r) => r.outcome)).toEqual([
+    undefined,
+    undefined,
+  ]);
+});
+
+it("can settle a floor without clearing the pause or requiring a model ID for the floor", async () => {
+  const ledger = new MemoryLedger();
+  const lock = await initial(ledger, {
+    ...file,
+    floors: [
+      {
+        id: "manual",
+        on: "item",
+        when: { op: "eq", value: "b" },
+        action: "review",
+        why: "Needs inspection.",
+      },
+    ],
   });
+  const input = { ledger, lock, oracle, cases: ["a", "b", "c"].map((id) => example(id)) };
+  await shadowCases({ ...input, oracle: named("another") });
+  const floor = await shadowCases({ ...input, resumePin: true, limit: 1 });
+  expect(floor.stages.prospective).toMatchObject({ floored: 1, excludedByPin: 1 });
+  expect(floor.pinMismatch).toMatchObject({ recorded: "another", remaining: { prospective: 1 } });
+  const paused = await shadowCases(input);
+  expect(paused.pinMismatch).toEqual(floor.pinMismatch);
+  expect(paused.stages.prospective).toMatchObject({ already: 2, asked: 0, excludedByPin: 1 });
 });

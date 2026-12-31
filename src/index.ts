@@ -141,6 +141,7 @@ export {
 export {
   type CaseStage,
   DEFAULT_DAILY_BUDGET_USD,
+  type PinMismatch,
   previewCases,
   type ShadowOptions,
   type ShadowResult,

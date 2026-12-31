@@ -175,6 +175,8 @@ it("distinguishes a changed policy or plan from the lock and --frozen even ignor
   expect(out.output).toMatch(/Sealed holdout .*asked 1/);
   expect(out.output).toContain("Planned sample");
   expect(out.output).toContain("Left out 1");
+  expect(out.output).toContain("no recorded model ID");
+  expect((await run("--frozen", "--resume-pin")).exitCode).toBe(2);
   expect((await new JsonlLedger(path("ledger.jsonl")).all()).every(isHoldout)).toBe(true);
   await write("gate.lock.json", old.replace('"actAbove": 0.8', '"actAbove": 0.1'));
   expect((await run("--frozen")).exitCode).toBe(2);
