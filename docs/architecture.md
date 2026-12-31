@@ -74,7 +74,8 @@ experiments/pilot/    Sourced shadow fixtures, frozen-policy evidence experiment
 scripts/set-key.ps1   Hidden-input prompt that writes API keys to the gitignored .env
 scripts/profiles.ts   bun run profiles: profiles/*.json from the live ledgers, with profiles/README.md
 profiles/             Calibration profiles shipped with the package, one per model pin and kind
-tests/                Vitest; statistical tests are seeded and tolerance-bounded
+tests/                Vitest (development only, pinned in package.json and bun.lock)
+                      Statistical tests are seeded and tolerance-bounded
 ```
 
 ## API tiers
