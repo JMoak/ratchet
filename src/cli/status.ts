@@ -31,7 +31,7 @@ import type { GateFile, MapFile } from "../cases/files.ts";
 import { type CompiledGate, compileGateFile, parseGateFile } from "../cases/gatefile.ts";
 import { type GateLock, gateFromLock, parseLock } from "../cases/lock.ts";
 import { parseMapFile } from "../cases/map.ts";
-import { previewCases, replayRows } from "../cases/run.ts";
+import { type PinMismatch, previewCases, replayRows } from "../cases/run.ts";
 import { placeholders, validateGate } from "../cases/validate.ts";
 import { Engine } from "../engine.ts";
 import { describeActBar, describeExactBar } from "../ledger/bars.ts";
@@ -60,7 +60,12 @@ import {
   readLedgerRows,
   runCommand,
 } from "./common.ts";
-import { developmentCases } from "./shadow.ts";
+import {
+  describePinMismatch,
+  developmentCases,
+  hasRemainingCases,
+  UNPINNED_REPLAY,
+} from "./shadow.ts";
 import { optionalWorkdirPath, WORKDIR_FILES, type WorkdirFile, workdirFlags } from "./workdir.ts";
 
 export const STATUS_USAGE = `Usage: ratchet status --dir <dir> [--json]
@@ -89,7 +94,7 @@ const FILES: readonly WorkdirFile[] = ["map", "gate", "cases", "holdout", "ledge
  * - `ingest`: the files are ready and no cases have been ingested.
  * - `develop`: cases are in; development history is being replayed and the gate improved.
  * - `freeze`: development rows support a bar; a person can approve the gate.
- * - `frozen`: approved, with the sealed holdout or later decisions still to replay.
+ * - `frozen`: approved, with cases still to replay or replay paused at the model check.
  * - `qualifying`: the planned sample is filling from decisions made after the freeze.
  * - `labels`: the planned sample is complete and waiting for labels.
  * - `qualified`: the planned test passed; the gate may be enforced by the application.
@@ -139,6 +144,7 @@ export interface StatusReport {
     /** True when gate.json has since been edited: a new candidate, not the frozen gate. */
     readonly candidate: boolean;
   };
+  readonly pinMismatch?: PinMismatch;
   /** Cases the next replay would ask, by stage. */
   readonly toAsk?: {
     readonly development: number;
@@ -606,6 +612,13 @@ export async function readStatus(p: Parsed, io: StatusIo = {}): Promise<StatusRe
   );
   const rollout: RolloutStatus = await restored.rollout.evaluate();
   const saved = (lock as GateLock).checkpoint;
+  if (lock?.pin === undefined) evidence.push(UNPINNED_REPLAY);
+  const excluded =
+    (preview.stages.holdout.excludedByPin ?? 0) + (preview.stages.prospective.excludedByPin ?? 0);
+  if (excluded > 0)
+    evidence.push(
+      `The model pin excludes ${excluded} recorded answer${excluded === 1 ? "" : "s"} from the frozen gate's evidence.`,
+    );
   const savedEnforce = saved.mode === "enforce";
   const savedRejected = saved.format === 3 && saved.rejected;
   const acceptance = rollout.acceptance;
@@ -642,6 +655,23 @@ export async function readStatus(p: Parsed, io: StatusIo = {}): Promise<StatusRe
   }
   evidence.push(`rollout: ${rollout.reason}`);
   const result = { ...withCases, toAsk, ...(planned !== undefined ? { planned } : {}) };
+
+  if (preview.pinMismatch) {
+    waiting.push(describePinMismatch(preview.pinMismatch));
+    if (hasRemainingCases(preview.pinMismatch)) {
+      next.push({
+        actor: "person",
+        command: `ratchet shadow --dir ${at} --resume-pin`,
+        why: "restore the pinned model and preview the remaining cases. Adding --live sends data and spends money, with the same model check on each answer",
+      });
+    } else {
+      next.push({
+        actor: "person",
+        why: "restore the pinned model and ingest new decisions made after the freeze before resuming. Every available case already has a decision",
+      });
+    }
+    return { ...result, stage: "frozen", pinMismatch: preview.pinMismatch };
+  }
 
   const unsaved =
     (rollout.mode === "enforce") !== savedEnforce ||
@@ -755,7 +785,8 @@ const STAGE_WORDS: Readonly<Record<Stage, string>> = {
 function render(r: StatusReport): string {
   const lines: string[] = [];
   const name = r.gate ?? "(no gate yet)";
-  lines.push(`${name}${r.dir !== undefined ? ` in ${r.dir}` : ""}: ${STAGE_WORDS[r.stage]}`, "");
+  const stage = r.pinMismatch ? "frozen, replay paused at the model check" : STAGE_WORDS[r.stage];
+  lines.push(`${name}${r.dir !== undefined ? ` in ${r.dir}` : ""}: ${stage}`, "");
   const present = (Object.keys(r.files) as WorkdirFile[]).filter((f) => r.files[f]);
   lines.push(`Files     ${present.length > 0 ? present.join(", ") : "none"}`);
   if (r.cases !== undefined) {
