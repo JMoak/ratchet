@@ -123,6 +123,11 @@ Every decision made after the freeze, by people who never saw the gate, counts t
 sample, however it arrives. `status` shows how many planned acts are in, how many the plan needs
 and, once there is enough to say, how many days that is at the pace so far.
 
+If the provider returns a different model ID or omits the pinned ID, replay pauses before
+the next case. Check `status`, restore the original model and preview the unused cases with
+`ratchet shadow --dir refunds --resume-pin`. The [recovery steps](cli.md#when-the-recorded-model-changes)
+keep the lock and the record of what you already paid for.
+
 Both fixed samples (the sealed holdout's and the planned one) usually hold a few acts on cases
 nobody answered, because a rule used to decide them. The gate would act there, so someone has to
 say whether it would be right: `ratchet review --dir refunds --planned` queues exactly those

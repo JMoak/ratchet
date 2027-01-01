@@ -454,8 +454,9 @@ promotion is still the planned test.
   for live deployments. A moving alias is not a version; an absent/different recorded model
   fails this check. An unexpected model on a new answered row within the current
   rubric/policy/version scope returns to shadow on the next evaluation even before it is
-  labelled. This is an evidence check, not a provider-request guard: the application must
-  prevent unapproved model changes before acting.
+  labelled. [Frozen replay](cli.md#when-the-recorded-model-changes) pauses further requests
+  at that answer. A live application must still prevent unapproved model changes before
+  acting. A provider that keeps reporting the same ID can change models undetected.
 - The acceptance plan (target, confidence, errors allowed, group cap, sample size), the
   audit limits and any demotion rule other than `window` are part of the scope, so changing any
   of them starts a new phase.

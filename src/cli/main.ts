@@ -52,7 +52,7 @@ Onboard a decision from decisions already made (one directory per decision, --di
   ratchet ingest   <export> --dir <dir> [--preview] [--skip-invalid] [--holdout-share 0.3] [--json]
   ratchet ingest   --source claude-code --dir <dir> [--since <iso>] [--project <text>] [--preview]
   ratchet validate --dir <dir> [--render 3] [--json]
-  ratchet shadow   --dir <dir> [--live] [--budget <usd>] [--limit <n>] [--frozen] [--json]
+  ratchet shadow   --dir <dir> [--live] [--budget <usd>] [--limit <n>] [--frozen] [--resume-pin] [--json]
   ratchet freeze   --dir <dir> [--act-above <p>] [--approved-by <name>]
   ratchet status   --dir <dir> [--json]
   ratchet referee  --dir <dir> --model <id> [--live] [--budget <usd>] [--limit <n>] [--json]

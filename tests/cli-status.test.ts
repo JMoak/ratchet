@@ -341,6 +341,98 @@ it.each([
   },
 );
 
+it("pauses a sealed replay when the model omits its ID and resumes only the unused cases", async () => {
+  await frozen();
+  await load([fresh(1)]);
+  const missing = {
+    expected: "test/desk-1",
+    recorded: null,
+    stage: "holdout",
+    remaining: { holdout: 14, prospective: 1 },
+  };
+  const liveArgs = [...args(), "--live", "--json"];
+  const first = await ok(shadow([...liveArgs, "--limit", "3"], { oracle: rules }));
+  expect(JSON.parse(first)).toMatchObject({
+    pinMismatch: missing,
+    stages: { holdout: { asked: 1, labels: { census: 0 } }, prospective: { asked: 0 } },
+    checkpoint: { mode: "shadow" },
+    next: `ratchet shadow ${at()} --resume-pin --limit 3`,
+  });
+  const ledger = await read("ledger.jsonl");
+  const providerFor = vi.spyOn(provider, "liveOracle");
+  const dry = await ok(shadow(args()));
+  const preview = await ok(
+    shadow([...args(), "--resume-pin", "--frozen", "--budget", "0.2", "--limit", "2", "--json"]),
+  );
+  expect(JSON.parse(preview)).toMatchObject({
+    dryRun: true,
+    pinMismatch: missing,
+    stages: { holdout: { asked: 2 } },
+    next: `ratchet shadow ${at()} --live --frozen --resume-pin --budget 0.2 --limit 2`,
+  });
+  const blocked = await ok(shadow(liveArgs));
+  expect(providerFor).not.toHaveBeenCalled();
+  expect(JSON.parse(blocked)).toMatchObject({
+    pinMismatch: missing,
+    stages: { holdout: { asked: 0 } },
+  });
+  expect(await report()).toMatchObject({
+    stage: "frozen",
+    pinMismatch: missing,
+    toAsk: none,
+    next: [person(/restore the pinned model/, `shadow ${at()} --resume-pin`)],
+  });
+  const text = await ok(status(args()));
+  for (const view of [dry, text]) {
+    expect(view).toContain('Expected "test/desk-1", received no model ID');
+  }
+  for (const view of [first, dry, preview, blocked, text]) expect(view).not.toContain("item-h35");
+  expect(await read("ledger.jsonl")).toBe(ledger);
+
+  const resumed = JSON.parse(await replay("--resume-pin", "--json"));
+  expect(resumed).toMatchObject({
+    stages: {
+      holdout: { asked: 14, already: 1, repaired: 0, excludedByPin: 1 },
+      prospective: { asked: 1 },
+    },
+    rollout: { mode: "shadow", acceptance: { status: "collecting", acts: 1 } },
+  });
+  const recovered = await report();
+  expect(recovered.pinMismatch).toBeUndefined();
+  expect(recovered.evidence).toContainEqual(expect.stringContaining("excludes 1 recorded answer"));
+  expect((await shadow([...liveArgs, "--resume-pin"])).exitCode).toBe(2);
+  expect(providerFor).not.toHaveBeenCalled();
+});
+
+it("returns a qualified gate to shadow when the last available answer has a new model", async () => {
+  await frozen();
+  await load([1, 2, 3, 4, 5].map((i) => fresh(i)));
+  await replay();
+  expect((await report()).stage).toBe("qualified");
+  await load([fresh(6)]);
+  const changed: Oracle = {
+    id: oracle.id,
+    decide: async (s, qs) =>
+      (await oracle.decide(s, qs)).map((d) => ({ ...d, model: "test/desk-2" })),
+  };
+  const last = await ok(shadow([...args(), "--live", "--json"], { oracle: changed }));
+  expect(JSON.parse(last)).toMatchObject({
+    pinMismatch: { recorded: "test/desk-2", remaining: { holdout: 0, prospective: 0 } },
+    rollout: { mode: "shadow" },
+    checkpoint: { mode: "shadow" },
+    next: `ratchet status ${at()}`,
+  });
+  expect(await report()).toMatchObject({
+    stage: "frozen",
+    next: [person(/ingest new decisions/)],
+  });
+  for (const view of [await ok(status(args())), await ok(shadow(args()))]) {
+    expect(view).toContain("No cases remain.");
+    expect(view).not.toContain("with cases still to replay");
+    expect(view).not.toContain("--resume-pin");
+  }
+});
+
 it("keeps sealed review separate from the grouped plan, reports its pace and saves a blind pass only on replay", async () => {
   await frozen("pending");
   const locked = await report();

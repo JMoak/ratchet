@@ -39,7 +39,7 @@ Onboard a decision from decisions already made (one directory per decision, --di
   ratchet ingest   <export> --dir <dir> [--preview] [--skip-invalid] [--holdout-share 0.3] [--json]
   ratchet ingest   --source claude-code --dir <dir> [--since <iso>] [--project <text>] [--preview]
   ratchet validate --dir <dir> [--render 3] [--json]
-  ratchet shadow   --dir <dir> [--live] [--budget <usd>] [--limit <n>] [--frozen] [--json]
+  ratchet shadow   --dir <dir> [--live] [--budget <usd>] [--limit <n>] [--frozen] [--resume-pin] [--json]
   ratchet freeze   --dir <dir> [--act-above <p>] [--approved-by <name>]
   ratchet status   --dir <dir> [--json]
   ratchet referee  --dir <dir> --model <id> [--live] [--budget <usd>] [--limit <n>] [--json]
@@ -382,7 +382,7 @@ Exit 2 covers usage, unreadable paths and invalid gate JSON.
 
 ```text
 ratchet shadow (--dir <dir> | --gate <file> --cases <file>) [--holdout <file>]
-               [--ledger <file>] [--lock <file>] [--frozen]
+               [--ledger <file>] [--lock <file>] [--frozen] [--resume-pin]
                [--live] [--budget <usd>] [--limit <n>] [--json]
 ```
 
@@ -406,6 +406,7 @@ These file flags apply to **both `shadow` and `freeze`**. Keep the paths distinc
 | `--budget <usd>` | 0.50 | positive spend cap per UTC day across the ledger, including earlier runs |
 | `--limit <n>` | all | positive integer cap on new gate requests across stages. Repairs do not use it |
 | `--frozen` | off | require a lock and use the approved gate even if the draft changed |
+| `--resume-pin` | off | [resume a paused replay](#when-the-recorded-model-changes) with the original model pin, preview only unless you add `--live` |
 | `--json` | off | one object with dry-run, frozen and candidate flags, validation findings, counts by stage and next step. A frozen live run includes rollout and checkpoint |
 
 Before a freeze the gate runs on development cases. An edited `gate.json` that differs from
@@ -441,8 +442,8 @@ Development labels  blind 0, census 1302, moment 0, consequence 0
 - **Asked** counts gate requests, including the 1,089 here that floors settled without a
   model call. **Failed open** counts errors that went to review. They can be asked again.
   **Cost** is this run's spend for the stage.
-- **Already done** means the case has a successful row for this gate, rubric, policy and
-  evidence version with no missing answers to attach. **Repaired** counts existing decisions
+- **Already done** means the case has an answered or floored row for this gate, rubric, policy
+  and evidence version with no eligible labels left to attach. **Repaired** counts existing decisions
   given missing labels without another request, including late answers and interrupted
   writes. These repairs run first, even on matching development rows after a freeze.
 - **Labels** counts labels appended on this pass by class, including those on floored rows.
@@ -476,11 +477,44 @@ saving it needs no provider key. Even a line saying `Rollout enforce` executes n
 uses TypeSafe and `TYPESAFE_API_KEY`. Keys come from the environment. Check the rendered
 evidence and agree to sending it and to the spend before running live.
 
-Exit 0 includes a preview with reported findings, a budget or limit stop, failed-open rows
-and a rejected planned test. Exit 2 covers usage, unreadable files, a missing required lock,
+Exit 0 includes a preview with reported findings, a budget or limit stop, a model pause,
+failed-open rows and a rejected planned test. Exit 2 covers usage (including `--resume-pin`
+without a pause), unreadable files, a missing required lock,
 an invalid gate, failed live validation or missing model or credentials for pending requests.
 If the lock changed during replay the newer lock stays in place and decisions already written
 remain on the ledger.
+
+### When the recorded model changes
+
+A provider can serve a different model under the same name. Once a lock pins a model ID,
+the first answer carrying a different ID or no ID pauses the replay. The ledger keeps the
+answer and its cost. The runner skips its labels and never asks that
+case again under this configuration. Ordinary runs send no more cases, even after a restart
+or a lost checkpoint write. They can still repair labels on eligible rows.
+
+Restore the model named in the lock. Preview the remaining work, then try one new case if
+you agree to the cost and the transfer of its data.
+
+```sh
+ratchet status --dir refunds
+ratchet shadow --dir refunds --resume-pin
+ratchet shadow --dir refunds --resume-pin --live --limit 1
+```
+
+The first matching model answer clears the pause. Continue with ordinary `shadow --live`.
+A mismatch pauses again. A failed request is retryable and a floor can settle a case without
+calling the model. Neither clears the pause. If there are no unused cases, ingest new
+decisions made after the freeze. If the gate file has changed, add `--frozen` to both
+`shadow` commands to select the approved gate.
+
+`shadow --json` and `status --json` report `pinMismatch` while paused. It includes `expected`,
+`recorded` (`null` for a missing ID), `stage`, and `remaining` counts for `holdout` and
+`prospective`, including retryable failures and cases beyond `--limit`. The stage count
+`excludedByPin` includes mismatches in `asked` or `already`, even after recovery. In the SDK
+pass `resumePin: true` to `previewCases` or `shadowCases` for the same recovery.
+
+The check can only compare IDs reported by the provider. It cannot detect a model change
+behind an unchanged ID. A lock without a pin warns that checking is unavailable.
 
 ## `freeze`
 
@@ -598,7 +632,7 @@ The heading gives the stage. In `--json` the same stages have short names.
 | `ingest` | the map and gate parse but there are no readable cases yet. Check `Waiting on a person` before importing |
 | `develop` | replay is due or the evidence does not yet support a bar. Inspect the question and inputs or collect more cases |
 | `freeze` | no development requests remain and a fitted or fixed-sequence bar is available. A person can consider freezing |
-| `frozen` | the gate matches the lock and sealed or prospective requests remain. This takes precedence over the test result |
+| `frozen` | the gate matches the lock and requests remain or replay is paused at the model check. This takes precedence over the test result |
 | `qualifying` | the frozen replay is caught up and the prospective sample is still filling |
 | `labels` | all prospective slots are filled and at least one still needs a label or adjudication |
 | `qualified` | the prospective test passed. Enforcing in the application is a person's decision |
@@ -632,8 +666,9 @@ Next
   no case answer, even if a later blind review labelled the ledger row.
 - **Frozen** gives the time, approver if named, bar and how it was chosen (`exact`, `fitted`
   by the Wilson scan or `manual`), and recorded pin. A changed gate is a development
-  candidate. Replay the approved gate with `shadow --frozen`. **To replay** counts outstanding
-  new requests by stage.
+  candidate. Replay the approved gate with `shadow --frozen`. **To replay** counts the requests
+  an ordinary run would make. During a [model pause](#when-the-recorded-model-changes) it is
+  zero. **Waiting on a person** shows the model IDs and cases left to ask.
 - **Planned** counts prospective acts after retries and group caps. While collecting, after
   at least a day and one act, the pace is acts divided by days since the freeze. Days left
   rounds the remaining acts at that pace up to whole days. A complete sample can still need

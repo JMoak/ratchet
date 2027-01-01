@@ -7,6 +7,13 @@ policy, strategy, state builder or model pin) is called out so you know when to 
 
 ## Unreleased
 
+### Keywork decision imports
+
+Count decisions by an outside program separately and reject inconsistent attribution.
+Recognize human answers to `outside` and `always` asks. Count exact repeats once and exclude
+conflicting versions of a call across the input files. Preview, replay and pace now use the
+same eligible answers. Existing labels, the gate and its rubric are unchanged.
+
 ### Added: onboarding from decisions already made
 
 A path from an export of past decisions to a gate that may act, with no application code until
@@ -107,6 +114,10 @@ existing ledger, because each reads a tag or a field no existing row carries.
   figures and in spend.
 - The CLI's top-level help is organised around its two jobs, onboarding a decision and reading a
   ledger.
+- Frozen `shadow` replay pauses at the first answer with a changed or missing model ID under
+  a pin. The ledger keeps its cost. The runner skips its labels and leaves the remaining cases
+  untouched across restarts. `status` shows how to restore the model and continue with
+  `--resume-pin` under the original lock **(evidence)**.
 
 ### Added: minimal recipe forge
 

@@ -8,6 +8,7 @@ import { parseLock, serializeLock } from "../cases/lock.ts";
 import {
   type CaseStage,
   DEFAULT_DAILY_BUDGET_USD,
+  type PinMismatch,
   previewCases,
   type ShadowResult,
   shadowCases,
@@ -27,7 +28,7 @@ import {
   workdirPath,
 } from "./workdir.ts";
 
-export const SHADOW_USAGE = `Usage: ratchet shadow --dir <dir> [--live] [--budget <usd>] [--limit <n>] [--frozen] [--json]
+export const SHADOW_USAGE = `Usage: ratchet shadow --dir <dir> [--live] [--budget <usd>] [--limit <n>] [--frozen] [--resume-pin] [--json]
 
 Preview remaining gate requests and the first development state. With --live, record
 decisions in shadow and attach answers after the gate rules. A matching lock opens
@@ -43,6 +44,7 @@ the sealed holdout and starts counting decisions made since the freeze.
   --budget <usd>   Spend cap per UTC day on this ledger. Default 0.50.
   --limit <n>      At most this many new gate requests, oldest first within each stage.
   --frozen         Use the lock even when the gate file has changed.
+  --resume-pin     After a model change, try the next case with the original pin restored.
   --json           Print a single JSON object.
 
 Exit codes: 0 ok, 2 usage error, invalid gate or unreadable input.
@@ -145,6 +147,26 @@ const NOTHING_TO_ASK: Oracle = {
   decide: () => Promise.reject(new Error("shadow planned no request and was asked for one")),
 };
 
+export const UNPINNED_REPLAY =
+  "The lock has no recorded model ID. Replay cannot detect a model change.";
+
+export function hasRemainingCases({ remaining }: PinMismatch): boolean {
+  return remaining.holdout + remaining.prospective > 0;
+}
+
+export function describePinMismatch(mismatch: PinMismatch): string {
+  const { expected, recorded, stage, remaining } = mismatch;
+  const seen = recorded === null ? "no model ID" : JSON.stringify(recorded);
+  const where = stage === "holdout" ? "sealed holdout" : "prospective sample";
+  const left = hasRemainingCases(mismatch)
+    ? `Cases left to ask  ${remaining.holdout} sealed, ${remaining.prospective} prospective.`
+    : "No cases remain.";
+  return (
+    `Replay paused during the ${where}. Expected ${JSON.stringify(expected)}, received ${seen}. ` +
+    `The ledger keeps that answer and its cost. The case will not be asked again. ${left}`
+  );
+}
+
 function render(result: ShadowResult, frozen: boolean, dry: boolean): string[] {
   const lines: string[] = [];
   const stages: CaseStage[] = frozen ? ["holdout", "prospective"] : ["development"];
@@ -159,7 +181,8 @@ function render(result: ShadowResult, frozen: boolean, dry: boolean): string[] {
     lines.push(
       `${names[stage]} (${s.cases} cases)  ${dry ? "would ask" : "asked"} ${s.asked}, already done ${s.already}, ${dry ? "would repair" : "repaired"} ${s.repaired}` +
         (dry ? "" : `, floored ${s.floored}, failed open ${s.failedOpen}, cost ${usd(s.cost)}`) +
-        (s.invalidTruths ? `, invalid answers ${s.invalidTruths}` : ""),
+        (s.invalidTruths ? `, invalid answers ${s.invalidTruths}` : "") +
+        (s.excludedByPin ? `, excluded by model pin ${s.excludedByPin}` : ""),
     );
   }
   if (frozen)
@@ -175,6 +198,14 @@ function render(result: ShadowResult, frozen: boolean, dry: boolean): string[] {
   if (result.stoppedAtBudget)
     lines.push("Stopped at the daily budget. Resume on the next UTC day.");
   if (result.stoppedAtLimit) lines.push("More cases remain beyond --limit.");
+  if (result.pinMismatch) {
+    lines.push(
+      describePinMismatch(result.pinMismatch),
+      hasRemainingCases(result.pinMismatch)
+        ? "Restore the pinned model before resuming. Each answer must match the same pin."
+        : "Restore the pinned model and ingest new decisions made after the freeze before resuming.",
+    );
+  }
   if (result.rollout) {
     const { mode, reason, acceptance } = result.rollout;
     lines.push(`Rollout ${mode}  ${reason}`);
@@ -216,15 +247,21 @@ async function run(p: Parsed, injected?: Oracle): Promise<CommandResult> {
   const candidate = saved !== undefined && !lock;
   const compiled = compileGateFile(gate, lock?.pin === undefined ? {} : { pin: lock.pin });
   const dev = (await developmentCases(paths.cases, "shadow")).sort(byDecisionTime);
-  const { errors, warnings, rendered } = validateGate(compiled, dev, {
+  const {
+    errors,
+    warnings: findings,
+    rendered,
+  } = validateGate(compiled, dev, {
     render: live || lock ? 0 : 1,
   });
+  const warnings = lock && lock.pin === undefined ? [...findings, UNPINNED_REPLAY] : findings;
   if (live && errors.length) throw new CliError(errors.join("\n"), "shadow");
   const cases = lock ? [...dev, ...(await sealedCases(paths.holdout))] : dev;
   const input = {
     gate,
     cases,
     ledger: new JsonlLedger(paths.ledger),
+    resumePin: p.booleans.has("resume-pin"),
     ...(lock ? { lock } : {}),
     ...(limit !== undefined ? { limit } : {}),
   };
@@ -265,16 +302,20 @@ async function run(p: Parsed, injected?: Oracle): Promise<CommandResult> {
     result.stoppedAtLimit ||
     Object.values(result.stages).some((s) => s.failedOpen > 0);
   const args = caseArgs(p);
-  const next =
-    errors.length && !force
-      ? `ratchet validate --gate "${paths.gate}" --cases "${paths.cases}"`
-      : again
-        ? `ratchet shadow ${args} --live${force ? " --frozen" : ""}` +
-          (p.values.has("budget") ? ` --budget ${dailyBudgetUsd}` : "") +
-          (limit === undefined ? "" : ` --limit ${limit}`)
-        : lock
-          ? `ratchet status ${args}`
-          : `ratchet freeze ${args}`;
+  const selected = force ? " --frozen" : "";
+  const limits =
+    (p.values.has("budget") ? ` --budget ${dailyBudgetUsd}` : "") +
+    (limit === undefined ? "" : ` --limit ${limit}`);
+  let next = lock ? `ratchet status ${args}` : `ratchet freeze ${args}`;
+  if (errors.length && !force) {
+    next = `ratchet validate --gate "${paths.gate}" --cases "${paths.cases}"`;
+  } else if (result.pinMismatch) {
+    const resume = !live && input.resumePin ? " --live" : "";
+    if (hasRemainingCases(result.pinMismatch))
+      next = `ratchet shadow ${args}${resume}${selected} --resume-pin${limits}`;
+  } else if (again) {
+    next = `ratchet shadow ${args} --live${selected}${limits}`;
+  }
   if (p.booleans.has("json")) {
     return {
       exitCode: 0,
@@ -318,7 +359,7 @@ export async function shadow(
       argv,
       {
         values: [...CASE_FLAGS, "budget", "limit"],
-        booleans: ["live", "frozen", "json", "help"],
+        booleans: ["live", "frozen", "resume-pin", "json", "help"],
       },
       "shadow",
     );

@@ -2,7 +2,7 @@ import type { Engine } from "../../src/engine.ts";
 import type { Gate } from "../../src/gate.ts";
 import type { JudgeVerdict } from "../../src/types.ts";
 import { KEYWORK_LABEL_SOURCE } from "./gate.ts";
-import { type AnsweredBy, decisionKey, type ToolDecision } from "./record.ts";
+import { type AnsweredBy, decisionKey, reconcileDecisions, type ToolDecision } from "./record.ts";
 import { toolCallState } from "./state.ts";
 
 /** Ledger tag naming the keywork call a row came from; it makes ingestion idempotent. */
@@ -27,6 +27,8 @@ export function withinWindow(d: ToolDecision, window: AnswerWindow): boolean {
 export interface IngestResult {
   /** Decisions a person answered inside the window: the population the gate would replace. */
   readonly population: number;
+  readonly duplicateRows: number;
+  readonly conflictingRows: number;
   /** Rows asked of the gate in this run. */
   readonly asked: number;
   /** Person-answered decisions already in the ledger from an earlier run. */
@@ -39,6 +41,41 @@ export interface IngestResult {
   readonly steering: number;
   /** True when the budget ran out and the rest were left for a later run. */
   readonly stoppedAtBudget: boolean;
+}
+
+/** Identifiers need a total order even when a locale collates distinct strings equally. */
+function compareId(a: string, b: string): number {
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+/** Dry runs, shadow replay and pace estimates share the same eligible calls. */
+export function selectDecisions(rows: readonly ToolDecision[], window: AnswerWindow = {}) {
+  const skipped = { headless: 0, grant: 0, rule: 0, program: 0, unknown: 0 };
+  let outsideWindow = 0;
+  let steering = 0;
+  const { decisions, duplicateRows, conflictingRows } = reconcileDecisions(rows);
+  const eligible: ToolDecision[] = [];
+  for (const d of decisions) {
+    if (d.answer.by !== "person") skipped[d.answer.by]++;
+    else if (!withinWindow(d, window)) outsideWindow++;
+    else if (d.answer.verdict === "denied" && d.answer.reason === "not-now") steering++;
+    else eligible.push(d);
+  }
+  eligible.sort(
+    (a, b) =>
+      Date.parse(a.answer.at) - Date.parse(b.answer.at) ||
+      compareId(a.callId, b.callId) ||
+      compareId(a.session, b.session),
+  );
+  return {
+    eligible,
+    population: eligible.length,
+    duplicateRows,
+    conflictingRows,
+    skipped,
+    outsideWindow,
+    steering,
+  };
 }
 
 /**
@@ -62,9 +99,7 @@ export async function ingestDecisions(
   decisions: readonly ToolDecision[],
   window: AnswerWindow = {},
 ): Promise<IngestResult> {
-  const skipped = { headless: 0, grant: 0, rule: 0, unknown: 0 };
-  let outsideWindow = 0;
-  let steering = 0;
+  const { eligible, ...counts } = selectDecisions(decisions, window);
   // Rows of this question only: a reworded rubric is a new question, and its calls are asked
   // again. A failed-open row bought no answer, so its call is asked again too.
   const seen = new Set(
@@ -72,30 +107,10 @@ export async function ingestDecisions(
       r.failedOpen || r.questionHash !== gate.questionHash ? [] : r.tags,
     ),
   );
-  const population = decisions
-    .filter((d) => {
-      if (d.answer.by !== "person") {
-        skipped[d.answer.by]++;
-        return false;
-      }
-      if (!withinWindow(d, window)) {
-        outsideWindow++;
-        return false;
-      }
-      if (d.answer.verdict === "denied" && d.answer.reason === "not-now") {
-        steering++;
-        return false;
-      }
-      return true;
-    })
-    .sort(
-      (a, b) =>
-        Date.parse(a.answer.at) - Date.parse(b.answer.at) || a.callId.localeCompare(b.callId),
-    );
   let asked = 0;
   let already = 0;
   let stoppedAtBudget = false;
-  for (const d of population) {
+  for (const d of eligible) {
     const tag = callTag(d);
     if (seen.has(tag)) {
       already++;
@@ -124,13 +139,5 @@ export async function ingestDecisions(
     });
     asked++;
   }
-  return {
-    population: population.length,
-    asked,
-    already,
-    skipped,
-    outsideWindow,
-    steering,
-    stoppedAtBudget,
-  };
+  return { ...counts, asked, already, stoppedAtBudget };
 }
