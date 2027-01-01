@@ -81,6 +81,26 @@ shadow gate keywork.tool  -->  one ledger per phase (experiments/out/keywork/, g
 report: evidence, diagnostics; the fit and how to freeze, or acceptance status and pace
 ```
 
+**2026-12-29 · Outside programs.** Keywork can report an answer made by another program
+with `gate: "outside"` and `by: "program"` in `keywork.tool-decision/1`. The reader requires
+the pair and counts both approvals and denials under `skipped.program`. They contribute
+no oracle calls, labels or ledger rows. A conflicting attribution is rejected with its line
+number. The reason for asking is independent. A person can answer an ask whose
+`ask.rule` is `outside` or `always`. The reader accepts both and uses `answer.by` to
+choose the source of the label.
+
+Reconcile all valid rows across the input files before choosing an answer source or a
+phase. Exact repeats of a parsed decision count once. Conflicting versions of one ledger
+tag are excluded as a group, even if one version would normally be skipped. This keeps
+repeated exports from inflating population and pace estimates. Resolve conflicts at
+the source before another import. Dry runs, replay and pace use the same population.
+A deferred denial (`not-now`) stays out of all three. When two sessions have the same
+answer time and call ID, session order breaks the tie before a spend cap applies.
+Comparisons use code units so that host locale cannot change the order.
+
+The batch check cannot relabel earlier imports. Review past labels separately if the
+source has changed. The gate remains in shadow.
+
 Only a person's fresh answer is evidence. keywork 1.3 marks every decision with `asked`, so a
 call covered by a standing grant, decided by a rule or refused by the headless guard is left
 out. Older journals that cannot tell an answer from a grant (`by: "unknown"`) are left out too.

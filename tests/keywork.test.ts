@@ -98,6 +98,47 @@ describe("keywork decision export", () => {
     expect(parsed.rejected.map((r) => r.line)).toEqual([3, 4, 5]);
   });
 
+  it("counts outside program answers without turning them into labels", async () => {
+    const record = (gate: string, by: string, verdict = "granted") => {
+      const base = decision();
+      return JSON.stringify({
+        schema: KEYWORK_SCHEMA,
+        ...base,
+        answer: { ...base.answer, gate, by, verdict },
+      });
+    };
+    const parsed = parseToolDecisions(
+      [
+        record("outside", "program"),
+        record("outside", "program", "denied"),
+        record("outside", "person"),
+        record("user", "program"),
+        record("outside", "unknown"),
+        record("user", "unrecognized"),
+      ].join("\n"),
+    );
+    expect(parsed.rejected.map((r) => r.line)).toEqual([3, 4, 5, 6]);
+    const seen: string[] = [];
+    const { engine, gate } = setup(fixedOracle(0.99, seen));
+    const result = await ingestDecisions(engine, gate, parsed.decisions);
+    expect(result).toMatchObject({ population: 0, asked: 0, skipped: { program: 2 } });
+    expect(seen).toEqual([]);
+    expect(await engine.ledger.all()).toEqual([]);
+  });
+
+  it("keeps the reason for asking separate from who answered", () => {
+    const base = decision();
+    const records = ["outside", "always", "other"].map((rule) =>
+      JSON.stringify({ schema: KEYWORK_SCHEMA, ...base, ask: { ...base.ask, rule } }),
+    );
+    const parsed = parseToolDecisions(records.join("\n"));
+    expect(parsed.decisions.map((d) => [d.ask?.rule, d.answer.by])).toEqual([
+      ["outside", "person"],
+      ["always", "person"],
+    ]);
+    expect(parsed.rejected.map((r) => r.line)).toEqual([3]);
+  });
+
   it("reads why a person denied and rejects a reason it does not know", () => {
     const base = JSON.parse(JSON.stringify({ schema: KEYWORK_SCHEMA, ...decision() }));
     const notNow = { ...base, answer: { ...base.answer, verdict: "denied", reason: "not-now" } };
@@ -235,6 +276,52 @@ describe("keywork ingestion", () => {
     expect(await ledger.all()).toHaveLength(2);
   });
 
+  it("quarantines conflicting attributions before filtering and counts an exact repeat once", async () => {
+    const yes = decision();
+    const no = decision();
+    const auto = { ...no, answer: { ...no.answer, by: "program", gate: "outside" } } as const;
+    const clash = decision();
+    const denied = { ...clash, answer: { ...clash.answer, verdict: "denied" } } as const;
+    const rows = [yes, structuredClone(yes), no, auto, clash, denied, denied];
+    for (const order of [rows, [...rows].reverse()]) {
+      const { engine, gate } = setup(fixedOracle(0.99));
+      const result = await ingestDecisions(engine, gate, order);
+      expect(result).toMatchObject({
+        population: 1,
+        asked: 1,
+        duplicateRows: 1,
+        conflictingRows: 5,
+        skipped: { program: 0 },
+      });
+      expect((await engine.ledger.all()).map((row) => row.tags[0])).toEqual([callTag(yes)]);
+    }
+  });
+
+  it("excludes disagreements across the phase boundary before filtering by date", async () => {
+    const current = decision();
+    const earlier = { ...current, answer: { ...current.answer, at: "2026-08-01T00:00:00Z" } };
+    const { engine, gate } = setup(fixedOracle(0.99));
+    const result = await ingestDecisions(engine, gate, [earlier, current], {
+      since: KEYWORK_FIT_FROM,
+    });
+    expect(result).toMatchObject({ population: 0, asked: 0, conflictingRows: 2 });
+    expect(await engine.ledger.all()).toEqual([]);
+  });
+
+  it("breaks simultaneous call ID ties by session before spending the budget", async () => {
+    const first = decision({ session: "e\u0301" });
+    const last = { ...first, session: "é" };
+    for (const rows of [
+      [last, first],
+      [first, last],
+    ]) {
+      const { engine, gate } = setup(fixedOracle(0.99), 0.00001);
+      const result = await ingestDecisions(engine, gate, rows);
+      expect(result).toMatchObject({ asked: 1, stoppedAtBudget: true });
+      expect((await engine.ledger.all()).map((row) => row.tags[0])).toEqual([callTag(first)]);
+    }
+  });
+
   it("never asks twice about a call already in the ledger", async () => {
     const { engine, gate } = setup(fixedOracle(0.99));
     const decisions = [decision(), decision()];
@@ -361,14 +448,17 @@ describe("keywork report and acceptance", () => {
     const { engine, gate } = setup(fixedOracle(0.99));
     const fresh = [decision(), decision()];
     const smoke = decision({ answer: { ...decision().answer, at: "2026-08-01T00:00:00.000Z" } });
+    const later = decision({
+      answer: { ...decision().answer, verdict: "denied", reason: "not-now" },
+    });
     await ingestDecisions(engine, gate, fresh);
 
     const report = keyworkReport(await engine.ledger.all(), gate, {
       ...evidence,
-      decisions: [...fresh, smoke],
+      decisions: [...fresh, smoke, later, ...fresh],
     });
 
-    expect(report).toContain("2 person answers over 1 days");
+    expect(report).toContain("2 eligible answers over 1 day");
   });
 
   it("reports the fit on fit rows, reading their labels freely, and how to freeze", async () => {

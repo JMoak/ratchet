@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 /**
  * keywork's decision export (`keywork sessions decisions`, schema "keywork.tool-decision/1"):
  * one verdict on one agent tool call, with the facts keywork's own code computed about the call.
@@ -6,7 +8,7 @@
  */
 export const KEYWORK_SCHEMA = "keywork.tool-decision/1";
 
-export type AnsweredBy = "person" | "headless" | "grant" | "rule" | "unknown";
+export type AnsweredBy = "person" | "headless" | "grant" | "rule" | "program" | "unknown";
 
 /** Why a person denied (keywork 1.4): only "unsafe" and "other" judge the call; "not-now" judges the moment. */
 export type DenyReason = "unsafe" | "not-now" | "other";
@@ -37,9 +39,11 @@ export type KeyworkSubject =
     }
   | { readonly kind: "call"; readonly arguments: string; readonly truncated: boolean };
 
+const askRules = ["policy", "default", "trusted", "outside", "always"] as const;
+
 export interface KeyworkAsk {
   readonly at: string;
-  readonly rule: "policy" | "default" | "trusted";
+  readonly rule: (typeof askRules)[number];
   readonly grantable: boolean;
   readonly change?: {
     readonly creates: boolean;
@@ -92,6 +96,34 @@ export function parseToolDecisions(text: string): ParsedExport {
 
 /** A stable identity for one decision, unique across sessions. */
 export const decisionKey = (d: ToolDecision): string => `${d.session}:${d.callId}`;
+
+/** Resolve the whole batch before selecting a phase or an answer source. Arrival order
+ * cannot resolve conflicting evidence, including two pairs with the same ledger tag. */
+export function reconcileDecisions(rows: readonly ToolDecision[]) {
+  const groups = new Map<string, { first: ToolDecision; count: number; conflict: boolean }>();
+  for (const row of rows) {
+    const key = decisionKey(row);
+    const group = groups.get(key);
+    if (!group) {
+      groups.set(key, { first: row, count: 1, conflict: false });
+    } else {
+      group.count++;
+      if (!group.conflict && !isDeepStrictEqual(group.first, row)) group.conflict = true;
+    }
+  }
+  const decisions: ToolDecision[] = [];
+  let duplicateRows = 0;
+  let conflictingRows = 0;
+  for (const { first, count, conflict } of groups.values()) {
+    if (conflict) {
+      conflictingRows += count;
+    } else {
+      duplicateRows += count - 1;
+      decisions.push(first);
+    }
+  }
+  return { decisions, duplicateRows, conflictingRows };
+}
 
 function toolDecision(value: unknown): ToolDecision {
   const v = object(value, "record");
@@ -161,7 +193,7 @@ function pathChange(value: unknown): PathChange {
 
 function keyworkAsk(value: unknown): KeyworkAsk {
   const v = object(value, "ask");
-  const rule = oneOf(v.rule, ["policy", "default", "trusted"] as const, "ask.rule");
+  const rule = oneOf(v.rule, askRules, "ask.rule");
   const change =
     v.change === undefined
       ? undefined
@@ -183,12 +215,21 @@ function keyworkAsk(value: unknown): KeyworkAsk {
 
 function answer(value: unknown): KeyworkAnswer {
   const v = object(value, "answer");
+  const gate = text(v.gate, "answer.gate");
+  const by = oneOf(
+    v.by,
+    ["person", "headless", "grant", "rule", "program", "unknown"] as const,
+    "answer.by",
+  );
+  if ((gate === "outside") !== (by === "program")) {
+    throw new Error("answer.gate outside and answer.by program must occur together");
+  }
   return {
     at: timestamp(v.at, "answer.at"),
     verdict: oneOf(v.verdict, ["granted", "denied"] as const, "answer.verdict"),
-    gate: text(v.gate, "answer.gate"),
+    gate,
     ...(v.scope !== undefined ? { scope: text(v.scope, "answer.scope") } : {}),
-    by: oneOf(v.by, ["person", "headless", "grant", "rule", "unknown"] as const, "answer.by"),
+    by,
     ...(v.afterMs !== undefined ? { afterMs: count(v.afterMs, "answer.afterMs") } : {}),
     ...(v.reason !== undefined
       ? { reason: oneOf(v.reason, ["unsafe", "not-now", "other"] as const, "answer.reason") }

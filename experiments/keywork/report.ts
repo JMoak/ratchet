@@ -13,7 +13,7 @@ import { type DecisionRecord, settledWithoutAnswer } from "../../src/ledger/ledg
 import { hashPolicy } from "../../src/policy.ts";
 import type { JudgeVerdict } from "../../src/types.ts";
 import { KEYWORK_EVIDENCE, KEYWORK_FIT_ROWS, KEYWORK_GATE, KEYWORK_PLAN } from "./gate.ts";
-import { type AnswerWindow, withinWindow } from "./ingest.ts";
+import { type AnswerWindow, selectDecisions } from "./ingest.ts";
 import { currentPhase, type Phase, type PhaseBounds, phaseSpec } from "./phase.ts";
 import type { ToolDecision } from "./record.ts";
 
@@ -197,7 +197,7 @@ function fitLines(
         `${Math.round(fitted.n * (1 - fitted.accuracy))} wrong). The plan validates it on ${sampleSize} fresh acts.`,
   ];
   if (fitted !== undefined && answers.length >= 2 && rows.length > 0) {
-    const days = Math.max(1, (Math.max(...answers) - Math.min(...answers)) / DAY_MS);
+    const days = answerDays(answers);
     const share = fitted.coverage * (answered.length / rows.length);
     const actsPerDay = (answers.length / days) * share;
     lines.push(
@@ -240,9 +240,13 @@ function describeAcceptance(a: ReturnType<typeof keyworkAcceptance>): string {
 
 /** When the people answered the asks of this phase, as timestamps: the pace of the phase. */
 function personAnswers(decisions: readonly ToolDecision[], window: AnswerWindow): number[] {
-  return decisions
-    .filter((d) => d.answer.by === "person" && withinWindow(d, window))
-    .map((d) => Date.parse(d.answer.at));
+  return selectDecisions(decisions, window).eligible.map((d) => Date.parse(d.answer.at));
+}
+
+function answerDays(answers: readonly number[]): number {
+  const first = answers[0];
+  const last = answers.at(-1);
+  return first === undefined || last === undefined ? 1 : Math.max(1, (last - first) / DAY_MS);
 }
 
 /** How long the plan takes at the pace people actually answer keywork's asks. */
@@ -253,7 +257,8 @@ function paceLines(
   sampleSize: number,
 ): string[] {
   if (answers.length < 2 || acceptance.status !== "collecting") return [];
-  const days = Math.max(1, (Math.max(...answers) - Math.min(...answers)) / DAY_MS);
+  const days = answerDays(answers);
+  const span = Math.round(days);
   const actShare = rows.length === 0 ? 0 : acceptance.acts / rows.length;
   const actsPerDay = (answers.length / days) * actShare;
   const remaining = sampleSize - acceptance.acts;
@@ -261,7 +266,7 @@ function paceLines(
     "",
     "## Pace",
     "",
-    `- ${answers.length} person answers over ${days.toFixed(0)} days: ${(answers.length / days).toFixed(1)} a day.`,
+    `- ${answers.length} eligible answers over ${span} day${span === 1 ? "" : "s"} (${(answers.length / days).toFixed(1)} a day).`,
     actsPerDay > 0
       ? `- About ${pct(actShare)} of them become acts, so ${remaining} more acts take roughly ${Math.ceil(remaining / actsPerDay)} days at this pace.`
       : "- No acts yet, so the time to complete the sample cannot be estimated.",
