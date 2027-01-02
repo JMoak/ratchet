@@ -9,7 +9,7 @@ import {
   parseLock,
   serializeLock,
 } from "../src/cases/lock.ts";
-import { shadowCases } from "../src/cases/run.ts";
+import { previewCases, shadowCases, skewedHistory } from "../src/cases/run.ts";
 import { Engine } from "../src/engine.ts";
 import { MemoryLedger } from "../src/ledger/ledger.ts";
 import { caseTagOf, isHistory, isHoldout } from "../src/ledger/origin.ts";
@@ -37,7 +37,7 @@ const named = (model: string): Oracle => ({
   decide: async (s, qs) => (await rules.decide(s, qs)).map((d) => ({ ...d, model })),
 });
 const oracle = named(pin);
-async function initial(ledger: MemoryLedger, approved = file): Promise<GateLock> {
+async function initial(ledger: MemoryLedger, approved = file) {
   const compiled = compileGateFile(approved, { pin });
   const gate = new Engine({ oracle, ledger }).gate(compiled.spec);
   await gate.rollout.evaluate();
@@ -48,6 +48,7 @@ async function initial(ledger: MemoryLedger, approved = file): Promise<GateLock>
     gate: approved,
     evidenceVersion: compiled.evidenceVersion,
     frozenAt,
+    skewedHistory: [],
     pin,
     checkpoint,
     approval: {
@@ -59,7 +60,7 @@ async function initial(ledger: MemoryLedger, approved = file): Promise<GateLock>
       holdout: 0,
       bar: { method: "manual", rows: 0, sources: { blind: 0, census: 0 } },
     },
-  };
+  } satisfies GateLock;
 }
 
 function example(id: string, extra: Partial<CaseSnapshot> = {}): Case {
@@ -100,7 +101,6 @@ it("round trips a lock as text or data and refuses changes even outside the evid
     /evidenceVersion/,
   );
   for (const edit of [
-    { schema: "ratchet.lock/2" },
     { evidenceVersion: "another" },
     { pin: "another" },
     { gate: { ...file, policy: { actAbove: 0.7 } } },
@@ -108,6 +108,8 @@ it("round trips a lock as text or data and refuses changes even outside the evid
     { approval: { ...lock.approval, approvedBy: "other" } },
     { frozenAt: "2026-05-09T02:00:00.000Z" },
     { frozenAt: "bad date" },
+    { skewedHistory: ["0000000000000000"] },
+    { skewedHistory: ["not a fingerprint"] },
     { checkpoint: { ...lock.checkpoint, afterId: "bad" } },
     { checkpoint: { ...lock.checkpoint, mode: "enforce" } },
     { approval: null },
@@ -117,6 +119,42 @@ it("round trips a lock as text or data and refuses changes even outside the evid
   expect(() =>
     gateFromLock(new Engine({ oracle }), { ...lock, gate: { ...file, reversible: false } }),
   ).toThrow();
+});
+
+it("requires the history field on v2 and rejects unsupported versions before checksum verification", async () => {
+  const lock = await initial(new MemoryLedger());
+  const { skewedHistory: _, ...missing } = lock;
+  expect(lock.schema).toBe("ratchet.lock/2");
+  // @ts-expect-error a v2 lock must attest to its development history
+  expect(() => serializeLock(missing)).toThrow(/skewedHistory/);
+  // @ts-expect-error a v1 lock cannot claim the v2 history field
+  expect(() => serializeLock({ ...lock, schema: "ratchet.lock/1" })).toThrow(/skewedHistory/);
+  const data = JSON.parse(serializeLock(lock));
+  for (const skewedHistory of [
+    null,
+    undefined,
+    "bad",
+    ["bad"],
+    Array(1),
+    ["0".repeat(16), "0".repeat(16)],
+  ]) {
+    expect(() => parseLock({ ...data, skewedHistory })).toThrow(/skewedHistory/);
+  }
+  const ledger = new MemoryLedger();
+  await expect(
+    previewCases({ ledger, lock: { ...data, skewedHistory: undefined }, cases: [] }),
+  ).rejects.toThrow(/skewedHistory/);
+  await expect(
+    shadowCases({
+      ledger,
+      lock: { ...data, schema: "ratchet.lock/3" },
+      oracle,
+      cases: [example("new")],
+    }),
+  ).rejects.toThrow(/unsupported.*upgrade/i);
+  expect(await ledger.all()).toEqual([]);
+  expect(() => parseLock({ ...data, schema: "ratchet.lock/1" })).toThrow(/skewedHistory/);
+  expect(() => parseLock({ ...data, schema: "ratchet.lock/3" })).toThrow(/unsupported.*upgrade/i);
 });
 
 it("reads a pre-exact Wilson lock with its original checksum and validates both fitted methods", () => {
@@ -146,6 +184,7 @@ it("reads a pre-exact Wilson lock with its original checksum and validates both 
     checksum: "a2df65b8f2708f17",
   };
   const lock = parseLock(legacy);
+  expect(JSON.parse(serializeLock(lock))).toEqual(legacy);
   expect(lock.approval.bar.method).toBe("fitted");
   const { approval } = lock;
   const bar = { ...approval.bar, method: "exact" as const };
@@ -193,6 +232,52 @@ it("keeps undated history out, seals even future-dated holdouts and orders them 
   expect(rows.slice(-2).every((r) => !isHistory(r) && !isHoldout(r))).toBe(true);
   expect(rows.slice(0, 2).map(caseTagOf)).toEqual(["case:desk:first-held", "case:desk:still-held"]);
   expect(rows.slice(-2).map(caseTagOf)).toEqual(["case:desk:on-time", "case:desk:later"]);
+});
+
+it("keeps a known snapshot historical in a reordered batch even when the answer arrives later", async () => {
+  const ledger = new MemoryLedger();
+  const c = example("late");
+  await shadowCases({ ledger, oracle, gate: file, cases: [{ ...c, answers: [] }] });
+  const lock = parseLock(
+    serializeLock({
+      ...(await initial(ledger)),
+      skewedHistory: skewedHistory([c], frozenAt),
+    }),
+  );
+  const cases = [example("new"), c];
+  const run = await shadowCases({ oracle, ledger, lock, cases });
+  expect(run.stages.development).toMatchObject({ asked: 0, repaired: 1 });
+  expect(run.stages.prospective).toMatchObject({ asked: 1, already: 0 });
+  expect(run.rollout?.acceptance).toMatchObject({ acts: 1 });
+  expect((await ledger.all()).map(isHistory)).toEqual([true, false]);
+});
+
+it("uses an older approval's snapshot count before sorting, plus split and prior policy evidence", async () => {
+  const ledger = new MemoryLedger();
+  const seen = example("previous-policy");
+  await shadowCases({ ledger, oracle, gate: file, cases: [seen] });
+  const { skewedHistory: _, ...original } = await initial(ledger, {
+    ...file,
+    policy: { actAbove: 0.92 },
+  });
+  const lock = parseLock(serializeLock({ ...original, schema: "ratchet.lock/1" }));
+  await expect(previewCases({ ledger, lock, cases: [] })).rejects.toThrow(/full case file/);
+  const cases = [
+    example("held", { split: "holdout" }),
+    example("old-import", { at: "2040-01-01" }),
+    example("new"),
+    example("explicit", { split: "dev" }),
+    seen,
+  ];
+  const run = await shadowCases({ oracle, ledger, lock, cases });
+  expect(run.skippedHistory).toBe(3);
+  expect(run.stages.prospective).toMatchObject({ asked: 1, already: 0 });
+  expect(run.rollout?.acceptance).toMatchObject({ acts: 1 });
+  expect((await ledger.all()).map(caseTagOf)).toEqual([
+    "case:desk:previous-policy",
+    "case:desk:held",
+    "case:desk:new",
+  ]);
 });
 
 it("can finish a matching development row after freeze without replaying history", async () => {

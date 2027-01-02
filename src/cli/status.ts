@@ -29,9 +29,15 @@ import {
 } from "../cases/case.ts";
 import type { GateFile, MapFile } from "../cases/files.ts";
 import { type CompiledGate, compileGateFile, parseGateFile } from "../cases/gatefile.ts";
-import { type GateLock, gateFromLock, parseLock } from "../cases/lock.ts";
+import { type GateLock, gateFromLock, parseLock, UnsupportedLockError } from "../cases/lock.ts";
 import { parseMapFile } from "../cases/map.ts";
-import { type PinMismatch, previewCases, replayRows } from "../cases/run.ts";
+import {
+  type PinMismatch,
+  previewCases,
+  ReplayedHistoryError,
+  replayHistory,
+  replayRows,
+} from "../cases/run.ts";
 import { placeholders, validateGate } from "../cases/validate.ts";
 import { Engine } from "../engine.ts";
 import { describeActBar, describeExactBar } from "../ledger/bars.ts";
@@ -211,6 +217,7 @@ function mapWaiting(map: MapFile): { blocking: string[]; open: string[] } {
 }
 
 interface Loaded {
+  readonly unsupportedLock: boolean;
   readonly files: Record<WorkdirFile, boolean>;
   readonly problems: string[];
   readonly map?: MapFile;
@@ -232,6 +239,7 @@ async function load(p: Parsed): Promise<Loaded> {
     throw new CliError("--dir <dir> is required", "status");
   }
   const problems: string[] = [];
+  let unsupportedLock = false;
   const files = {} as Record<WorkdirFile, boolean>;
   const actual = new Map<WorkdirFile, string>();
   for (const file of FILES) {
@@ -264,6 +272,7 @@ async function load(p: Parsed): Promise<Loaded> {
     try {
       return parse(await readFile(path, "utf8"));
     } catch (e) {
+      if (e instanceof UnsupportedLockError) unsupportedLock = true;
       // A sealed case must never surface through a parser's message.
       problems.push(
         file === "holdout"
@@ -331,6 +340,7 @@ async function load(p: Parsed): Promise<Loaded> {
     rows,
     files,
     problems,
+    unsupportedLock,
     ...(map !== undefined ? { map } : {}),
     ...(gate !== undefined ? { gate } : {}),
     ...(compiled !== undefined ? { compiled } : {}),
@@ -343,20 +353,18 @@ async function load(p: Parsed): Promise<Loaded> {
 function countCases(
   dev: readonly Case[],
   compiled: CompiledGate | undefined,
-  lock: GateLock | undefined,
+  history: ReadonlySet<string> | undefined,
   sealed: number,
 ): NonNullable<StatusReport["cases"]> {
   const answers: Record<AnswerClass, number> = { blind: 0, census: 0, moment: 0, consequence: 0 };
   const admitted: readonly string[] = compiled?.sources ?? ["blind", "census"];
-  const boundary = lock === undefined ? undefined : Date.parse(lock.frozenAt);
   let readable = 0;
   let unanswered = 0;
   let afterFreeze = 0;
   let development = 0;
   for (const c of dev) {
     if (compiled !== undefined && c.task !== compiled.file.task) continue;
-    const at = c.snapshot.at === null ? undefined : Date.parse(c.snapshot.at);
-    if (boundary !== undefined && at !== undefined && at >= boundary) afterFreeze++;
+    if (history && !history.has(caseTag(c.task, c.id))) afterFreeze++;
     else development++;
     const best = labelOrder(c.answers).at(-1);
     if (best === undefined) {
@@ -416,7 +424,9 @@ export async function readStatus(p: Parsed, io: StatusIo = {}): Promise<StatusRe
         : {
             actor: "anyone",
             command: `ratchet status --dir ${at}`,
-            why: "restore the unreadable files listed above from their originals, then check progress again. Keep the holdout sealed",
+            why: loaded.unsupportedLock
+              ? "use a Ratchet reader that supports this lock, then check progress again. Keep the holdout sealed"
+              : "restore the unreadable files listed above from their originals, then check progress again. Keep the holdout sealed",
           },
     );
     return { ...base, ...(gate ? { gate: gate.id } : {}), stage: "draft" };
@@ -488,7 +498,8 @@ export async function readStatus(p: Parsed, io: StatusIo = {}): Promise<StatusRe
     return { ...head, stage: files.map ? "ingest" : "draft" };
   }
 
-  const cases = countCases(dev, compiled, frozen ? lock : undefined, sealed.length);
+  const history = frozen ? replayHistory(lock, dev, rows).history : undefined;
+  const cases = countCases(dev, compiled, history, sealed.length);
   const withCases = { ...head, cases };
   const findings = validateGate(compiled, dev);
   if (findings.errors.length > 0) {
@@ -501,11 +512,23 @@ export async function readStatus(p: Parsed, io: StatusIo = {}): Promise<StatusRe
     return { ...withCases, stage: "draft" };
   }
 
-  const preview = await previewCases({
-    ...(frozen ? { lock } : { gate }),
-    cases: frozen ? [...dev, ...sealed] : dev,
-    ledger,
-  });
+  let preview: Awaited<ReturnType<typeof previewCases>>;
+  try {
+    preview = await previewCases({
+      ...(frozen ? { lock } : { gate }),
+      cases: frozen ? [...dev, ...sealed] : dev,
+      ledger,
+    });
+  } catch (error) {
+    if (!(error instanceof ReplayedHistoryError)) throw error;
+    problems.push(error.message);
+    next.push({
+      actor: "person",
+      command: `ratchet freeze --dir ${at}`,
+      why: "start a fresh evidence phase after checking the development history",
+    });
+    return { ...withCases, stage: "frozen" };
+  }
   const toAsk = {
     development: preview.stages.development.asked,
     holdout: preview.stages.holdout.asked,

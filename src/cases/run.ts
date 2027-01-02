@@ -1,8 +1,10 @@
+import { isPlannedAct } from "../acceptance.ts";
 import { Engine } from "../engine.ts";
 import {
   type DecisionRecord,
   decisionRows,
   hashQuestion,
+  hashState,
   type Ledger,
   labelHistory,
   type Outcome,
@@ -36,13 +38,14 @@ import {
 } from "./case.ts";
 import type { GateFile } from "./files.ts";
 import { type CompiledGate, compileGateFile } from "./gatefile.ts";
-import { type GateLock, gateFromLock } from "./lock.ts";
+import { checkedLock, type GateLock, gateFromLock, LOCK_SCHEMA } from "./lock.ts";
 import { placeholders } from "./validate.ts";
 
 export const DEFAULT_DAILY_BUDGET_USD = 0.5;
 
 type ReplayInput = {
   readonly ledger: Ledger;
+  /** For older locks, pass the complete case file in foldCases order. */
   readonly cases: readonly Case[];
   /** Cap new gate requests across both stages. Repairs cost no requests. */
   readonly limit?: number;
@@ -138,6 +141,87 @@ export function replayRows(
       r.policyHash === policy &&
       caseTagOf(r) !== undefined,
   );
+}
+
+/** Usually empty. An exception binds the case identity, so neither a later label nor a
+ * different order of replay can make a decision shown at approval prospective. */
+export function skewedHistory(dev: readonly Case[], frozenAt: string): string[] {
+  const boundary = Date.parse(frozenAt);
+  return dev
+    .filter((c) => datedSince(c, boundary))
+    .map(({ task, id }) => hashState(caseTag(task, id)));
+}
+
+export function replayHistory(
+  lock: GateLock,
+  cases: readonly Case[],
+  ledger: readonly DecisionRecord[],
+) {
+  const boundary = Date.parse(lock.frozenAt);
+  const skewed = new Set(lock.skewedHistory);
+  const history = new Set<string>();
+  // Before locks carried exceptions, the approval counted the first N snapshots of
+  // this task. foldCases preserves that append order, including on later answers.
+  const legacy = lock.schema !== LOCK_SCHEMA;
+  let prefix = legacy ? lock.approval.selections.reduce((n, s) => n + s.cases, 0) : 0;
+  for (const c of cases) {
+    if (c.task !== lock.gate.task || c.snapshot.split === "holdout") continue;
+    const tag = caseTag(c.task, c.id);
+    if (
+      prefix > 0 ||
+      (legacy && c.snapshot.split === "dev") ||
+      !datedSince(c, boundary) ||
+      (skewed.size > 0 && skewed.has(hashState(tag)))
+    )
+      history.add(tag);
+    if (prefix > 0) prefix--;
+  }
+  // A refit changes the policy hash. Check prior visibility before replayRows
+  // restricts billing and label repairs to the matching policy.
+  const start = phaseStart(lock, ledger);
+  for (const [i, row] of ledger.entries()) {
+    const tag = caseTagOf(row);
+    if (!tag) continue;
+    const at = Date.parse(row.at);
+    if (at < boundary || (isHistory(row) && (i < start || at === boundary))) history.add(tag);
+  }
+  return { history, missing: prefix };
+}
+
+function datedSince(c: Case, boundary: number): boolean {
+  return c.snapshot.at !== null && Date.parse(c.snapshot.at) >= boundary;
+}
+
+function phaseStart(lock: GateLock, ledger: readonly DecisionRecord[]): number {
+  const cp = lock.checkpoint;
+  const from = cp.format === 3 && cp.accepted ? cp.accepted.from : cp.afterId;
+  return from === null ? 0 : ledger.findIndex((r) => r.id === from) + 1;
+}
+
+export class ReplayedHistoryError extends CaseError {}
+
+function checkLegacySample(
+  lock: GateLock,
+  ledger: readonly DecisionRecord[],
+  rows: readonly DecisionRecord[],
+  history: ReadonlySet<string>,
+) {
+  const { checkpoint, pin } = lock;
+  const accepted = checkpoint.format === 3 && checkpoint.accepted;
+  const active = new Set(
+    accepted ? accepted.sample : ledger.slice(phaseStart(lock, ledger)).map((r) => r.id),
+  );
+  const overlap = rows.some(
+    (row) =>
+      active.has(row.id) &&
+      (pin === undefined || row.model === pin) &&
+      isPlannedAct(row) &&
+      history.has(caseTagOf(row) ?? ""),
+  );
+  if (overlap)
+    throw new ReplayedHistoryError(
+      "This evidence phase includes development cases as planned acts. Review the original case file and freeze again before qualifying on fresh decisions.",
+    );
 }
 
 type Answered = Pick<DecisionRecord, "at" | "verdict">;
@@ -245,9 +329,14 @@ async function schedule(options: ReplayInput) {
   if (options.limit !== undefined && !(Number.isSafeInteger(limit) && limit > 0))
     throw new CaseError("limit must be a positive integer");
   const compiled = lock
-    ? compileGateFile(lock.gate, lock.pin === undefined ? {} : { pin: lock.pin })
+    ? compileGateFile(checkedLock(lock).gate, lock.pin === undefined ? {} : { pin: lock.pin })
     : compileGateFile(options.gate);
-  const boundary = lock ? Date.parse(lock.frozenAt) : undefined;
+  const ledger = await options.ledger.all();
+  const prior = lock && replayHistory(lock, cases, ledger);
+  if (prior?.missing)
+    throw new ReplayedHistoryError(
+      "This older lock was approved with more development cases. Restore the full case file in its original order.",
+    );
   const stages = { development: counts(), holdout: counts(), prospective: counts() };
   const groups: Record<CaseStage, Case[]> = { development: [], holdout: [], prospective: [] };
   const seen = new Set<string>();
@@ -259,15 +348,12 @@ async function schedule(options: ReplayInput) {
     if (seen.has(tag)) throw new CaseError("Duplicate case. Fold all events before replay.");
     seen.add(tag);
     if (c.snapshot.split === "holdout") groups.holdout.push(c);
-    else if (
-      boundary !== undefined &&
-      c.snapshot.at !== null &&
-      Date.parse(c.snapshot.at) >= boundary
-    )
-      groups.prospective.push(c);
+    else if (prior && !prior.history.has(tag)) groups.prospective.push(c);
     else groups.development.push(c);
   }
-  const rows = replayRows(compiled, await options.ledger.all());
+  const rows = replayRows(compiled, ledger);
+  if (lock && lock.schema !== LOCK_SCHEMA && prior)
+    checkLegacySample(lock, ledger, rows, prior.history);
   const drift = lastDrift(rows, lock?.pin);
   if (options.resumePin && !drift) {
     throw new CaseError("Resuming a model pin needs a frozen replay paused by a model change.");

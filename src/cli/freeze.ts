@@ -1,9 +1,10 @@
+import { isDeepStrictEqual } from "node:util";
 import { resolvePlan } from "../acceptance.ts";
 import { PASS_CHANCE_GOAL, proposeBar } from "../cases/bar.ts";
 import { answerClass, type Case, type CaseSelection } from "../cases/case.ts";
 import { type CompiledGate, compileGateFile, parseGateFile } from "../cases/gatefile.ts";
 import { type GateApproval, LOCK_SCHEMA, serializeLock } from "../cases/lock.ts";
-import { replayRows } from "../cases/run.ts";
+import { replayRows, skewedHistory } from "../cases/run.ts";
 import { type GateValidation, validateGate } from "../cases/validate.ts";
 import { Engine } from "../engine.ts";
 import { fitActBar } from "../ledger/bars.ts";
@@ -307,9 +308,9 @@ async function run(p: Parsed, io: ReviewIo): Promise<CommandResult> {
   const paths = await casePaths(p, "freeze");
   const original = await readTextFile(paths.gate, "gate", "freeze");
   const compiled = compileGateFile(parseGateFile(JSON.parse(original)));
-  const dev = (await developmentCases(paths.cases, "freeze")).filter(
-    (c) => c.task === compiled.file.task,
-  );
+  const development = async () =>
+    (await developmentCases(paths.cases, "freeze")).filter((c) => c.task === compiled.file.task);
+  const dev = await development();
   const validation = validateGate(compiled, dev);
   if (validation.errors.length) throw new CliError(validation.errors.join("\n"), "freeze");
   const ledger = new JsonlLedger(paths.ledger);
@@ -329,12 +330,14 @@ async function run(p: Parsed, io: ReviewIo): Promise<CommandResult> {
   if ((await io.ask(`Type the gate id "${file.id}" to confirm: `)) !== file.id) {
     return { exitCode: 1, output: "Freeze cancelled. Nothing written.\n" };
   }
+  const frozenAt = new Date().toISOString();
   if (
     (await optionalText(paths.gate, "freeze")) !== original ||
-    (await optionalText(paths.lock, "freeze")) !== previous
+    (await optionalText(paths.lock, "freeze")) !== previous ||
+    !isDeepStrictEqual(await development(), dev)
   )
     throw new CliError(
-      "Gate or lock changed during approval. Review the new files before freezing.",
+      "Gate, lock or cases changed during approval. Review the new files before freezing.",
       "freeze",
     );
 
@@ -344,12 +347,12 @@ async function run(p: Parsed, io: ReviewIo): Promise<CommandResult> {
   const status = await gate.rollout.evaluate();
   const checkpoint = gate.rollout.checkpoint();
   if (!checkpoint) throw new CliError(status.reason, "freeze");
-  const frozenAt = new Date().toISOString();
   const lock = serializeLock({
     schema: LOCK_SCHEMA,
     gate: file,
     evidenceVersion: approved.evidenceVersion,
     frozenAt,
+    skewedHistory: skewedHistory(dev, frozenAt),
     ...(pin !== undefined ? { pin } : {}),
     approval,
     checkpoint,
