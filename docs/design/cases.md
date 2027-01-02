@@ -162,10 +162,11 @@ candidates passes a 149-act zero-error test 64% of the time when each sits exact
 22% when half their errors are shared (section 17 of [sim-results.md](../sim-results.md)), so a
 reusable confirmation set is not a confirmation set.
 
-**Decisions made after the freeze are prospective, however they arrive.** A weekly export of
-decisions people made after `frozenAt`, replayed by the same command, is fresh evidence: the
-configuration was fixed before those decisions existed and the person answering never saw the
-gate. That is the fast honest road to `measured`: import, fit, freeze, and keep importing. At a
+**A prospective decision must be new to the frozen gate.** A weekly export can provide
+fresh cases when the source time is at or after `frozenAt` and the person answering never
+saw the gate. A case already known at approval stays in history even if its clock ran
+ahead. The [lock records these exceptions](../architecture.md#cases-and-gate-files).
+That is the fast honest road to `measured`. Import, fit, freeze, and keep importing. At a
 hundred decisions a week a 98% promise is tested in weeks, with no labelling beyond the work
 already being done. `freeze` records the rollout checkpoint, so `Rollout` is the one authority
 for the planned sample in the file path as in the SDK, and a gate promoted from exports carries

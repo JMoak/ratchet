@@ -192,7 +192,8 @@ it("shows the rubric, entries, floor support, sample, provenance and sealed coun
   expect(io.ask).toHaveBeenCalledTimes(1);
   const lock = parseLock(await read("gate.lock.json"));
   expect(lock).toMatchObject({
-    schema: "ratchet.lock/1",
+    schema: "ratchet.lock/2",
+    skewedHistory: [],
     checkpoint: { afterId: null, emptyAnchor: expect.any(String) },
     approval: {
       approvedBy: "A. Reviewer",
@@ -473,6 +474,20 @@ it("refuses mixed model ids even for an override, without mixing in other config
   await live(recorded("three"));
   expect((await freeze(["--dir", dir, ...manual], io)).exitCode).toBe(0);
   expect(parseLock(await read("gate.lock.json")).pin).toBe("three");
+});
+
+it("asks for a new approval if more cases arrive during the review", async () => {
+  const result = await freeze(["--dir", dir, ...manual], {
+    print: () => {},
+    ask: async () => {
+      await write("cases.jsonl", [lines("exception"), lines("late")].join("\n"));
+      return file.id;
+    },
+  });
+  expect(result.exitCode).toBe(2);
+  expect(result.output).toMatch(/cases.*changed during approval/i);
+  expect(await read("gate.json")).toBe(JSON.stringify(file));
+  expect(await readdir(dir)).not.toContain("gate.lock.json");
 });
 
 it("does not overwrite a candidate changed while the person was reading", async () => {

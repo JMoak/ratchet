@@ -7,7 +7,8 @@ import type { GateFile } from "./files.ts";
 import { type CompiledGate, compileGateFile, hashGateFile, parseGateFile } from "./gatefile.ts";
 import { placeholders } from "./validate.ts";
 
-export const LOCK_SCHEMA = "ratchet.lock/1";
+export const LOCK_SCHEMA = "ratchet.lock/2";
+const LEGACY_LOCK_SCHEMA = "ratchet.lock/1";
 
 export interface GateApproval {
   readonly approvedBy?: string;
@@ -34,8 +35,7 @@ export interface GateApproval {
   };
 }
 
-export interface GateLock {
-  readonly schema: typeof LOCK_SCHEMA;
+export type GateLock = {
   readonly gate: GateFile;
   readonly evidenceVersion: string;
   readonly frozenAt: string;
@@ -43,7 +43,14 @@ export interface GateLock {
   readonly pin?: string;
   readonly approval: GateApproval;
   readonly checkpoint: RolloutCheckpoint;
-}
+} & (
+  | {
+      readonly schema: typeof LOCK_SCHEMA;
+      /** Fingerprints of development cases dated at or beyond the freeze. Empty when none were found. */
+      readonly skewedHistory: readonly string[];
+    }
+  | { readonly schema: typeof LEGACY_LOCK_SCHEMA; readonly skewedHistory?: never }
+);
 
 type ObjectValue = Record<string, unknown>;
 const record = (v: unknown): v is ObjectValue =>
@@ -138,14 +145,23 @@ function checksum(lock: GateLock): string {
   );
 }
 
-function checked(value: unknown): GateLock {
-  if (!record(value) || value.schema !== LOCK_SCHEMA) throw new Error(`Expected ${LOCK_SCHEMA}`);
+export class UnsupportedLockError extends Error {}
+
+export function checkedLock(value: unknown): GateLock {
+  if (!record(value)) throw new Error("Expected a gate lock object");
+  const { schema } = value;
+  if (!text(schema) || !/^ratchet\.lock\/\d+$/.test(schema))
+    throw new Error(`Expected ${LOCK_SCHEMA} or ${LEGACY_LOCK_SCHEMA}`);
+  if (schema !== LOCK_SCHEMA && schema !== LEGACY_LOCK_SCHEMA)
+    throw new UnsupportedLockError(
+      `Unsupported lock version ${schema}. Expected ${LOCK_SCHEMA} or ${LEGACY_LOCK_SCHEMA}. Upgrade Ratchet to read newer locks.`,
+    );
   const gate = parseGateFile(value.gate);
   const evidenceVersion = hashGateFile(gate);
   if (evidenceVersion !== value.evidenceVersion)
     throw new Error("Lock evidenceVersion does not match its gate");
   if (placeholders(gate).length) throw new Error("A locked gate cannot contain placeholders");
-  const { frozenAt, pin } = value;
+  const { frozenAt, pin, skewedHistory } = value;
   if (
     !text(frozenAt) ||
     !Number.isFinite(Date.parse(frozenAt)) ||
@@ -155,8 +171,7 @@ function checked(value: unknown): GateLock {
   if (pin !== undefined && !text(pin)) throw new Error("Invalid lock model pin");
   if (!approval(value.approval)) throw new Error("Invalid lock approval");
   if (!checkpoint(value.checkpoint)) throw new Error("Invalid rollout checkpoint in lock");
-  return {
-    schema: LOCK_SCHEMA,
+  const fields = {
     gate,
     evidenceVersion,
     frozenAt,
@@ -164,13 +179,31 @@ function checked(value: unknown): GateLock {
     approval: value.approval,
     checkpoint: value.checkpoint,
   };
+  if (schema === LEGACY_LOCK_SCHEMA) {
+    if ("skewedHistory" in value) throw new Error(`${schema} cannot contain skewedHistory`);
+    return { schema, ...fields };
+  }
+  if (!historyList(skewedHistory, fields.approval))
+    throw new Error(`${schema} requires a valid skewedHistory list`);
+  return { schema, ...fields, skewedHistory };
+}
+
+function historyList(value: unknown, approved: GateApproval): value is string[] {
+  if (!Array.isArray(value) || value.length > approved.selections.reduce((n, s) => n + s.cases, 0))
+    return false;
+  const seen = new Set<string>();
+  for (const id of value) {
+    if (!text(id) || !/^[0-9a-f]{16}$/.test(id) || seen.has(id)) return false;
+    seen.add(id);
+  }
+  return true;
 }
 
 /** Read the file as text or parsed JSON. The checksum belongs to the wire format only. */
 export function parseLock(data: unknown): GateLock {
   const raw: unknown = typeof data === "string" ? JSON.parse(data) : data;
   if (!record(raw)) throw new Error("Expected a gate lock object");
-  const lock = checked(raw);
+  const lock = checkedLock(raw);
   if (raw.checksum !== checksum(lock) || Object.keys(raw).length !== Object.keys(lock).length + 1) {
     throw new Error("Gate lock checksum mismatch. Restore the approved file.");
   }
@@ -178,7 +211,7 @@ export function parseLock(data: unknown): GateLock {
 }
 
 export function serializeLock(lock: GateLock): string {
-  const data = checked(lock);
+  const data = checkedLock(lock);
   return `${JSON.stringify({ ...data, checksum: checksum(data) }, null, 2)}\n`;
 }
 
@@ -188,7 +221,7 @@ export function gateFromLock(
   engine: Engine,
   lock: GateLock,
 ): { gate: Gate; project: CompiledGate["project"] } {
-  const { gate, pin, checkpoint } = checked(lock);
+  const { gate, pin, checkpoint } = checkedLock(lock);
   const { spec, project } = compileGateFile(gate, pin === undefined ? {} : { pin });
   return {
     gate: engine.gate({ ...spec, rollout: { ...spec.rollout, checkpoint } }),

@@ -966,7 +966,7 @@ injected oracle and ledger, as [the walkthrough](../examples/cases/walkthrough.t
 | `schema.ts` | JSON Schemas for one case event, a map and a gate. Cross-field and data checks stay in the parsers and validator. |
 | `run.ts` | Schedule cases and label repairs for both preview and replay. A shadow engine records decisions and a separate controller evaluates the frozen gate on the same ledger. |
 | `bar.ts` | Compare preset bars on development groups and estimate the chance of passing the planned test. This is a choice before the test, separate from the fixed-sequence fit in `ledger/exact-bar.ts`. |
-| `lock.ts` | Check and serialize `ratchet.lock/1`. Rebuild the approved gate and its projection with `gateFromLock`. |
+| `lock.ts` | Check and serialize `ratchet.lock/2` and legacy `ratchet.lock/1`. Rebuild the approved gate and its projection with `gateFromLock`. |
 | `referee.ts` | Pair a second gate's answers with the first by row id, question and state. Compute disagreement and nominations without writing labels. |
 
 **From a file to a row.** `init.ts` turns the profile into drafts. `ingest.ts` routes either
@@ -1002,8 +1002,24 @@ enforce the boundary without reading cases or knowing which importer wrote them.
 **Across the freeze.** `freeze.ts` gets a person's approval, updates the gate's bar and saves
 its configuration, provenance, freeze instant, recorded pin when available and initial rollout
 checkpoint in the lock. Its checksum detects edits. It cannot authenticate the approver.
-Frozen replay compares the source decision time with `frozenAt`, opens the holdout, asks
-prospective cases and updates the checkpoint. `status.ts` reads progress without saving it.
+Frozen replay opens the holdout before asking prospective cases. A prospective case needs
+both a source decision time at or after `frozenAt` and a fresh identity. Every new
+`ratchet.lock/2` requires `skewedHistory`, a list of fingerprints for development cases
+dated at or beyond that instant. The list is usually empty. It covers unasked cases and
+supplemental imports already present at approval. `run.ts` checks earlier ledger history
+across policy changes before matching rows for reuse. A later answer can finish an
+existing decision without changing its stage.
+
+The SDK's `GateLock` type distinguishes the two formats by `schema`. `parseLock` checks the
+file and `serializeLock` preserves its version when updating a checkpoint. Version 1
+locks cannot carry the list. Their approval counts identify the first development
+snapshots of the task in `foldCases` order. Keep the complete source in that order when
+using `previewCases` or `shadowCases`. Replay also treats explicit development splits as
+history on these locks. A truncated prefix or overlap with the planned sample stops replay
+and surfaces in `status`. Counts alone cannot detect arbitrary reordering. Ledger-only
+readers and `gateFromLock` cannot reconstruct that prefix.
+[Check older samples](cli.md#shadow) before relying on them.
+
 In an application `gateFromLock(engine, lock)` restores the same projection and a gate in
 shadow. [Evaluate it over the same ledger](rollout.md#starting-from-an-export) before acting.
 

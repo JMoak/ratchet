@@ -8,7 +8,7 @@ import {
   type MapFile,
   PLACEHOLDER,
 } from "../src/cases/files.ts";
-import { parseLock } from "../src/cases/lock.ts";
+import { parseLock, serializeLock } from "../src/cases/lock.ts";
 import type { CommandResult } from "../src/cli/common.ts";
 import { freeze } from "../src/cli/freeze.ts";
 import { ingest } from "../src/cli/ingest.ts";
@@ -156,6 +156,80 @@ async function frozen(firstHeld = "yes") {
   await replay();
   await approve();
 }
+
+it("keeps known cases out of a new policy's sample even when the desk clock runs ahead", async () => {
+  await setup();
+  await load([fresh(1)]);
+  const ahead = (id: number, answer = "yes") => fresh(id, answer).replace(instant, "2030-01-02");
+  await load([ahead(2), ahead(3), ahead(4), ahead(5), ahead(6, "pending")]);
+  await replay("--limit", "2");
+  await ok(
+    freeze([...args(), "--act-above", "0.91"], { print: () => {}, ask: async () => gate.id }),
+  );
+  await load([ahead(6), fresh(7)]);
+
+  expect(await report()).toMatchObject({
+    cases: { development: 6, afterFreeze: 1 },
+    toAsk: { ...none, prospective: 1 },
+    planned: collecting,
+  });
+  const dry = JSON.parse(await ok(shadow([...args(), "--json"])));
+  expect(dry).toMatchObject({ skippedHistory: 6, stages: { prospective: { asked: 1 } } });
+  const run = JSON.parse(await replay("--json"));
+  expect(run).toMatchObject({
+    skippedHistory: 6,
+    stages: { prospective: { asked: 1 } },
+    rollout: { mode: "shadow", acceptance: { acts: 1 } },
+  });
+  await load([fresh(8), fresh(9), fresh(10), fresh(11)]);
+  await replay();
+  expect((await report()).stage).toBe("qualified");
+});
+
+it("blocks a legacy sample containing a development case, even after a saved promotion", async () => {
+  await setup();
+  await load([fresh(1)]);
+  const approve = () =>
+    ok(
+      freeze([...args(), "--act-above", "0.91"], {
+        print: () => {},
+        ask: async () => gate.id,
+      }),
+    );
+  const originalLock = async () => {
+    const { skewedHistory: _, ...fields } = parseLock(await read("gate.lock.json"));
+    return { ...fields, schema: "ratchet.lock/1" } as const;
+  };
+  await approve();
+  const first = await originalLock();
+  await load([fresh(2)]);
+  await approve();
+  const legacy = await originalLock();
+  await load([fresh(3), fresh(4), fresh(5), fresh(6)]);
+  // The first approval legitimately admits case two. The second already knew it.
+  await write("gate.lock.json", serializeLock(first));
+  await replay();
+  const updated = parseLock(await read("gate.lock.json"));
+  expect(updated.schema).toBe("ratchet.lock/1");
+  expect(updated).not.toHaveProperty("skewedHistory");
+  const { checkpoint } = updated;
+  expect(checkpoint.mode).toBe("enforce");
+  const saved = await read("ledger.jsonl");
+
+  for (const state of [first.checkpoint, checkpoint]) {
+    await write("gate.lock.json", serializeLock({ ...legacy, checkpoint: state }));
+    expect(await report()).toMatchObject({
+      stage: "frozen",
+      problems: [expect.stringMatching(/development cases as planned acts/)],
+      next: [person(/fresh evidence/, `freeze ${at()}`)],
+    });
+    const attempt = await shadow([...args(), "--live"], { oracle });
+    expect(attempt.exitCode).toBe(2);
+    expect(await read("ledger.jsonl")).toBe(saved);
+  }
+  await approve();
+  expect(await report()).toMatchObject({ planned: collecting, toAsk: none });
+});
 
 it("distinguishes usage errors from a new directory and prints a single JSON report", async () => {
   expect(await status(["-h"])).toEqual({ exitCode: 0, output: STATUS_USAGE });
@@ -649,6 +723,17 @@ it.each([
   expect(damaged.stage).toBe("draft");
   expect(damaged.problems).toContainEqual(expect.stringContaining(`${kind}:`));
   expect(damaged.next).toEqual([anyone(`status ${at()}`, /repair|restore/i)]);
+});
+
+it("asks for a compatible reader when the lock version is newer", async () => {
+  await setup();
+  await write("gate.lock.json", { schema: "ratchet.lock/3" });
+  const result = await report();
+  expect(result.problems).toEqual([
+    expect.stringMatching(/unsupported.*ratchet\.lock\/3.*upgrade/i),
+  ]);
+  expect(result.next).toEqual([anyone(`status ${at()}`, /reader/)]);
+  expect(JSON.stringify(result)).not.toMatch(/restore|checksum/i);
 });
 
 it("reports an unreadable file alongside other problems instead of treating it as missing", async () => {

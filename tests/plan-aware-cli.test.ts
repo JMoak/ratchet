@@ -61,6 +61,7 @@ async function fixture(changes: Partial<GateFile> = {}, model = pin) {
     lock,
     serializeLock({
       schema: LOCK_SCHEMA,
+      skewedHistory: [],
       gate: compiled.file,
       evidenceVersion: compiled.evidenceVersion,
       frozenAt: "2026-12-01T00:00:00.000Z",

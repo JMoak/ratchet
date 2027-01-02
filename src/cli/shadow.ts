@@ -10,11 +10,13 @@ import {
   DEFAULT_DAILY_BUDGET_USD,
   type PinMismatch,
   previewCases,
+  replayHistory,
   type ShadowResult,
   shadowCases,
 } from "../cases/run.ts";
 import { validateGate } from "../cases/validate.ts";
 import { JsonlLedger } from "../ledger/ledger.ts";
+import { caseTag } from "../ledger/origin.ts";
 import type { Oracle } from "../types.ts";
 import { CliError, numberFlag, type Parsed, parseArgs } from "./args.ts";
 import { type CommandResult, runCommand, usd } from "./common.ts";
@@ -246,7 +248,8 @@ async function run(p: Parsed, injected?: Oracle): Promise<CommandResult> {
   const lock = saved && isDeepStrictEqual(saved.gate, gate) ? saved : undefined;
   const candidate = saved !== undefined && !lock;
   const compiled = compileGateFile(gate, lock?.pin === undefined ? {} : { pin: lock.pin });
-  const dev = (await developmentCases(paths.cases, "shadow")).sort(byDecisionTime);
+  const dev = await developmentCases(paths.cases, "shadow");
+  if (!lock) dev.sort(byDecisionTime);
   const {
     errors,
     warnings: findings,
@@ -289,11 +292,10 @@ async function run(p: Parsed, injected?: Oracle): Promise<CommandResult> {
   if (!live && lock) {
     // A later export lives in the same file. Never present a prospective case as a
     // development example, even when the only history in the file is undated.
-    const first = dev.find(
-      (c) =>
-        c.task === gate.task &&
-        (c.snapshot.at === null || Date.parse(c.snapshot.at) < Date.parse(lock.frozenAt)),
-    );
+    const { history } = replayHistory(lock, dev, []);
+    const first = dev
+      .sort(byDecisionTime)
+      .find((c) => c.task === gate.task && history.has(caseTag(c.task, c.id)));
     if (first) preview = validateGate(compiled, [first], { render: 1 }).rendered[0]?.text;
   }
   const again =

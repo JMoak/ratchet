@@ -7,6 +7,17 @@ policy, strategy, state builder or model pin) is called out so you know when to 
 
 ## Unreleased
 
+### Fixed: development cases entering the planned sample
+
+Frozen replay keeps decisions known at approval in history even when the source clock
+runs ahead or the approved bar changes. Upgrade applications and readers before freezing.
+New approvals use `ratchet.lock/2` and require `skewedHistory`. Existing `ratchet.lock/1`
+files keep their format and checksum rules through checkpoint updates.
+
+Before relying on an older sample, run `ratchet status --dir <dir>` with the original
+append-only case file. If history entered the sample, keep the gate in shadow, review
+the files and freeze again for fresh evidence. The ledger stays intact.
+
 ### Keywork decision imports
 
 Count decisions by an outside program separately and reject inconsistent attribution.
@@ -35,7 +46,7 @@ the gate has earned enforcement. Guide: `docs/onboarding.md`; design: `docs/desi
   it was decided after the freeze), `validate` (floor support, leak checks and rendered
   states, computed from the cases), `shadow` (replay in shadow under a spend cap; a dry run
   without `--live`; resumable at both the ask and the label), `freeze` (a person's approval at a
-  terminal; writes `ratchet.lock/1`), `status` (where a decision stands and the next step, with
+  terminal; writes `ratchet.lock/2`), `status` (where a decision stands and the next step, with
   who may take it), `referee`, `schema` and `guide`. `gateFromLock` hands a qualified gate to the
   application that enforces it.
 - **A freeze proposes its bar for the test it is about to face.** A bar that only keeps the

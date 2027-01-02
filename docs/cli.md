@@ -219,8 +219,8 @@ stay in development. A case without a group counts as its own group for this cal
 An existing cases file fixes the split, even if no holdout was taken. Repeated cases keep
 their side. New cases are `unsplit` unless they belong to an already sealed group. Those
 stay sealed too, including undated calls, unless a known decision time is at or after the
-freeze. Unsplit cases go in `cases.jsonl`. What makes one prospective is the decision time
-against the lock, never the date of import.
+freeze. Unsplit cases go in `cases.jsonl`. Even an unsplit case already present at approval
+stays in development history.
 
 ### From an export
 
@@ -411,9 +411,17 @@ These file flags apply to **both `shadow` and `freeze`**. Keep the paths distinc
 
 Before a freeze the gate runs on development cases. An edited `gate.json` that differs from
 the lock is a new candidate and takes that path too. With the matching lock, replay skips
-new requests on development history, runs the sealed holdout first and then runs decisions
-faced at or after `frozenAt`. Within each stage it takes the oldest first, ties by id,
-undated cases last. An undated case cannot qualify as prospective.
+new requests on development history, runs the sealed holdout first and then runs new cases
+faced at or after `frozenAt`. A fast source clock or a later answer cannot make a known
+case fresh. Within each stage replay takes the oldest first, ties by id, undated cases last.
+An undated case cannot qualify as prospective.
+
+**Checking older samples.** Run `ratchet status --dir <dir>` with the original case file
+before relying on a sample collected under `ratchet.lock/1`. Preserve the order in which
+snapshots first appeared. If the file was shortened or reordered, restore it first. If
+status finds development cases among planned acts, keep the gate in shadow and review
+the source clock and case files. A person can then use `ratchet freeze --dir <dir>` to
+start a fresh sample. Replay leaves the old decisions on the ledger.
 
 A dry run reads the ledger and counts pending work. It shows the first development state
 and question where available, even when that case is already done. It neither spends nor
@@ -596,10 +604,14 @@ bounds reach the promise ([`src/cases/bar.ts`](../src/cases/bar.ts)).
   development answers actually recorded. Multiple recorded models stop a freeze. Without
   a recorded pin the rollout is unpinned.
 
-Approval writes the chosen policy back to `gate.json` and saves `gate.lock.json`
-(`ratchet.lock/1`), including the gate, evidence version, freeze instant, approval record,
-pin when available and initial [checkpoint](rollout.md#checkpoints-and-restart). Replacing
-a lock starts a new phase. It does not give another configuration a fresh holdout.
+**Upgrade readers first.** Approval writes the chosen policy back to `gate.json` and saves
+`gate.lock.json` as `ratchet.lock/2`. Older readers only understand `ratchet.lock/1`.
+The new format records the gate, evidence version, freeze instant, approval record, pin
+when available and initial [checkpoint](rollout.md#checkpoints-and-restart). It requires
+the checksummed `skewedHistory` list even when empty.
+
+Replay preserves a version 1 lock when it updates the checkpoint. Only a new approval
+starts a new phase with version 2. The sealed holdout retains its earlier readers.
 
 Exit 0 freezes. A different reply or end of input cancels with exit 1 and writes nothing.
 Exit 2 covers usage, piped input, invalid files, insufficient evidence for an automatic bar,

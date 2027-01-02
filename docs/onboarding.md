@@ -119,9 +119,11 @@ ratchet shadow --dir refunds --live
 ratchet status --dir refunds
 ```
 
-Every decision made after the freeze, by people who never saw the gate, counts toward the planned
-sample, however it arrives. `status` shows how many planned acts are in, how many the plan needs
-and, once there is enough to say, how many days that is at the pace so far.
+New cases decided at or after the freeze by people who never saw the gate can contribute to
+the planned sample. A case already present at approval stays in history, even if its source
+clock runs ahead or its answer arrives later. `status` shows how many planned acts are in,
+how many the plan needs and, once there is enough to say, how many days that is at the
+pace so far.
 
 If the provider returns a different model ID or omits the pinned ID, replay pauses before
 the next case. Check `status`, restore the original model and preview the unused cases with
@@ -170,7 +172,7 @@ production exactly what it was asked in replay. Persist `gate.rollout.checkpoint
 | --- | --- | --- | --- |
 | Development | history, `split:dev` | `estimated` | fit a bar, compare rubrics, find errors |
 | Sealed replay | history, `split:holdout`, asked once after a freeze | `backtested` | reject a candidate, justify the wait; shadow only |
-| What comes next | decisions made at or after the freeze | `measured` | promote, through `Rollout` |
+| What comes next | new decisions made at or after the freeze | `measured` | promote, through `Rollout` |
 
 - **History never earns `measured`.** A row replayed from a decision made before the freeze can
   fit a bar and can never fill a planned sample. The labels' age is not the reason; nothing in a
